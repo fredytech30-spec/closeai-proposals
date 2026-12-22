@@ -4,7 +4,7 @@
 
 ### Backend (Django 5.2 — 15 Tasks)
 - [x] [Backend] Add Django OpenAPI / JSON API documentation endpoint (`GET /api/schema/`)
-- [ ] [Backend] Enrichir `models.py` (TextChoices, champs audit/signature_hash/version, CheckConstraints, `to_public_dict()`) et créer le modèle immuable `ProposalEvent` + migration `0002` — `backend/proposals/models.py`, `backend/proposals/migrations/`
+- [x] [Backend] Enrichir `models.py` (TextChoices, champs audit/signature_hash/version, CheckConstraints, `to_public_dict()`) et créer le modèle immuable `ProposalEvent` + migration `0002` — `backend/proposals/models.py`, `backend/proposals/migrations/`
 - [ ] [Backend] Créer la hiérarchie `exceptions.py` et le mapping HTTP JSON propre (`400/401/403/404/409`) — `backend/proposals/exceptions.py`, `backend/proposals/views.py`
 - [ ] [Backend] Implémenter les tokens publics signés `TimestampSigner` (`make_public_token`, `verify_public_token`) + tests — `backend/proposals/tokens.py`, `backend/proposals/tests.py`
 - [ ] [Backend] Extraire la couche `services.py` avec `transaction.atomic()`, `select_for_update()`, FSM explicite, hash SHA-256 de signature et journalisation `ProposalEvent` — `backend/proposals/services.py`, `backend/proposals/views.py`

@@ -4,6 +4,7 @@ from proposals import views
 
 urlpatterns = [
     path("health/", views.health_check, name="health-check"),
+    path("schema/", views.api_schema, name="api-schema"),
     path("proposals/", views.proposal_list, name="proposal-list"),
     path("proposals/generate/", views.proposal_generate, name="proposal-generate"),
     path("proposals/<uuid:pk>/", views.proposal_detail, name="proposal-detail"),

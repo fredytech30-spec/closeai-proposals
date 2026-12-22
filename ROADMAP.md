@@ -11,6 +11,6 @@ Each item is a real, verifiable feature or quality upgrade. Mark `[x]` only afte
 - [ ] Add Angular Revenue Forecast & Conversion Chart in `pipeline-board.component.ts` (signed vs pending weighted pipeline)
 - [ ] Add Django CSV export endpoint (`GET /api/proposals/export/csv/`) for accounting & CRM sync
 - [ ] Add Proposal Template Library (SaaS Retainer, Mobile App MVP, Design Sprint) in Angular `call-studio.component.ts`
-- [ ] Add Django OpenAPI / JSON API documentation endpoint (`GET /api/schema/`)
+- [x] Add Django OpenAPI / JSON API documentation endpoint (`GET /api/schema/`)
 - [ ] Add GitHub Actions CI workflow (`.github/workflows/ci.yml`) running `python manage.py test`
 - [ ] Add Docker Compose healthchecks and production `gunicorn` configuration

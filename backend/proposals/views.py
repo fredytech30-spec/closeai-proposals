@@ -39,6 +39,41 @@ def _to_decimal(value, default: Decimal) -> Decimal:
 
 @csrf_exempt
 @require_GET
+def api_schema(request: HttpRequest) -> JsonResponse:
+    """Return an OpenAPI 3.0.3 JSON specification for the CloseAI REST API."""
+    return JsonResponse(
+        {
+            "openapi": "3.0.3",
+            "info": {
+                "title": "CloseAI Proposals REST API",
+                "version": "1.0.0",
+                "description": "B2B Call-to-Proposal, Client E-Signature & 30% Deposit Pipeline API.",
+            },
+            "paths": {
+                "/api/health/": {"get": {"summary": "Service health check"}},
+                "/api/schema/": {"get": {"summary": "OpenAPI 3.0.3 JSON schema"}},
+                "/api/proposals/": {"get": {"summary": "List all proposals"}},
+                "/api/proposals/generate/": {
+                    "post": {"summary": "Generate a priced proposal from discovery call notes"}
+                },
+                "/api/proposals/{id}/": {
+                    "get": {"summary": "Retrieve proposal details"},
+                    "delete": {"summary": "Delete a proposal and its line items"},
+                },
+                "/api/proposals/{id}/send/": {"post": {"summary": "Mark proposal as SENT"}},
+                "/api/proposals/{id}/sign/": {
+                    "post": {"summary": "Record binding client e-signature (SIGNED)"}
+                },
+                "/api/proposals/{id}/pay-deposit/": {
+                    "post": {"summary": "Confirm 30% deposit payment (DEPOSIT_PAID)"}
+                },
+            },
+        }
+    )
+
+
+@csrf_exempt
+@require_GET
 def health_check(request: HttpRequest) -> JsonResponse:
     return JsonResponse(
         {

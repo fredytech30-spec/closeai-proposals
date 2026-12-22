@@ -157,6 +157,15 @@ class CloseAIProposalAPITests(TestCase):
         self.assertEqual(proposal.status, Proposal.STATUS_SENT)
         self.assertIsNone(proposal.deposit_paid_at)
 
+    def test_openapi_schema_endpoint(self) -> None:
+        """GET /api/schema/ returns a valid OpenAPI 3.0.3 JSON contract."""
+        res = self.client.get("/api/schema/")
+        self.assertEqual(res.status_code, 200)
+        payload = res.json()
+        self.assertEqual(payload["openapi"], "3.0.3")
+        self.assertIn("/api/proposals/generate/", payload["paths"])
+        self.assertIn("/api/proposals/{id}/sign/", payload["paths"])
+
     def test_delete_proposal_cascades_line_items_and_milestones(self) -> None:
         """Deleting a proposal removes the proposal and all child records."""
         proposal = Proposal.objects.create(

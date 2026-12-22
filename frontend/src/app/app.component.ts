@@ -1,0 +1,348 @@
+import { Component, OnInit, computed, inject, signal } from '@angular/core';
+import { CommonModule } from '@angular/common';
+import {
+  DealStatus,
+  GenerateProposalPayload,
+  Locale,
+  Proposal,
+  SignProposalPayload,
+} from './models/proposal.model';
+import { ProposalService } from './services/proposal.service';
+import { PipelineBoardComponent } from './components/pipeline-board.component';
+import { CallStudioComponent } from './components/call-studio.component';
+import { ProposalPortalComponent } from './components/proposal-portal.component';
+
+type ActiveView = 'pipeline' | 'studio' | 'portal';
+
+@Component({
+  selector: 'app-root',
+  standalone: true,
+  imports: [
+    CommonModule,
+    PipelineBoardComponent,
+    CallStudioComponent,
+    ProposalPortalComponent,
+  ],
+  template: `
+    <div class="app-layout">
+      <!-- Minimalist Editorial Navbar -->
+      <header class="navbar no-print">
+        <div class="navbar-inner">
+          <div class="nav-left">
+            <button
+              type="button"
+              class="brand-btn"
+              (click)="activeView.set('pipeline')"
+            >
+              <span class="brand-badge">CA</span>
+              <span class="brand-name">CloseAI</span>
+            </button>
+
+            <nav class="nav-links" aria-label="Main navigation">
+              <button
+                type="button"
+                class="nav-link"
+                [class.nav-link--active]="activeView() === 'pipeline'"
+                (click)="activeView.set('pipeline')"
+              >
+                {{ locale() === 'fr' ? 'Pipeline' : 'Pipeline' }}
+              </button>
+              <button
+                type="button"
+                class="nav-link"
+                [class.nav-link--active]="activeView() === 'studio'"
+                (click)="activeView.set('studio')"
+              >
+                {{ locale() === 'fr' ? 'Nouvel Appel → Devis' : 'New Call → Proposal' }}
+              </button>
+            </nav>
+          </div>
+
+          <div class="nav-right">
+            <!-- Live Django REST API Indicator -->
+            <div
+              class="api-indicator"
+              [class.api-indicator--online]="proposalService.backendConnected()"
+              [title]="
+                proposalService.backendConnected()
+                  ? 'Connected to Django REST API (http://localhost:8000)'
+                  : 'Django API offline — running seamless local fallback'
+              "
+            >
+              <span class="api-dot"></span>
+              <span class="font-mono">
+                {{
+                  proposalService.backendConnected()
+                    ? 'Django API :8000'
+                    : locale() === 'fr'
+                      ? 'Mode Local'
+                      : 'Local Mode'
+                }}
+              </span>
+            </div>
+
+            <!-- FR / EN Language Toggle -->
+            <div class="lang-toggle" role="group" aria-label="Language">
+              <button
+                type="button"
+                class="lang-btn"
+                [class.lang-btn--active]="locale() === 'fr'"
+                (click)="locale.set('fr')"
+              >
+                FR
+              </button>
+              <button
+                type="button"
+                class="lang-btn"
+                [class.lang-btn--active]="locale() === 'en'"
+                (click)="locale.set('en')"
+              >
+                EN
+              </button>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <!-- Main Workspace -->
+      <main class="main-container">
+        @if (activeView() === 'pipeline') {
+          <app-pipeline-board
+            [proposals]="proposalService.proposals()"
+            [locale]="locale()"
+            (selectProposal)="openProposal($event)"
+            (newCall)="activeView.set('studio')"
+          />
+        } @else if (activeView() === 'studio') {
+          <app-call-studio
+            [locale]="locale()"
+            [loading]="proposalService.loading()"
+            (generate)="handleGenerate($event)"
+            (cancel)="activeView.set('pipeline')"
+          />
+        } @else if (selectedProposal(); as current) {
+          <app-proposal-portal
+            [proposal]="current"
+            [locale]="locale()"
+            [loading]="proposalService.loading()"
+            (back)="activeView.set('pipeline')"
+            (signProposal)="handleSign(current.id, $event)"
+            (payDepositEvent)="handlePayDeposit(current.id)"
+            (statusChange)="handleStatusChange(current.id, $event)"
+          />
+        }
+      </main>
+    </div>
+  `,
+  styles: [
+    `
+      .app-layout {
+        min-height: 100vh;
+        display: flex;
+        flex-direction: column;
+      }
+
+      .navbar {
+        position: sticky;
+        top: 0;
+        z-index: 30;
+        background: rgba(255, 255, 255, 0.92);
+        backdrop-filter: blur(8px);
+        border-bottom: 1px solid var(--border-hairline);
+      }
+
+      .navbar-inner {
+        max-width: 1180px;
+        margin: 0 auto;
+        padding: 0 24px;
+        height: 58px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 16px;
+      }
+
+      .nav-left,
+      .nav-right {
+        display: flex;
+        align-items: center;
+        gap: 16px;
+      }
+
+      .brand-btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 9px;
+        border: none;
+        background: transparent;
+        padding: 0;
+      }
+
+      .brand-badge {
+        width: 26px;
+        height: 26px;
+        border-radius: 6px;
+        background: var(--accent-indigo);
+        color: #ffffff;
+        display: grid;
+        place-items: center;
+        font-size: 11px;
+        font-weight: 700;
+        letter-spacing: -0.02em;
+      }
+
+      .brand-name {
+        font-size: 15px;
+        font-weight: 700;
+        letter-spacing: -0.02em;
+        color: var(--ink-primary);
+      }
+
+      .nav-links {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        padding-left: 12px;
+        border-left: 1px solid var(--border-hairline);
+      }
+
+      .nav-link {
+        border: none;
+        background: transparent;
+        padding: 6px 11px;
+        border-radius: 6px;
+        font-size: 13px;
+        font-weight: 500;
+        color: var(--ink-secondary);
+        transition: background-color 140ms ease, color 140ms ease;
+      }
+
+      .nav-link:hover {
+        background: var(--bg-subtle);
+        color: var(--ink-primary);
+      }
+
+      .nav-link--active {
+        background: var(--accent-indigo-soft);
+        color: var(--accent-indigo);
+      }
+
+      .api-indicator {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 4px 10px;
+        border-radius: 999px;
+        border: 1px solid var(--border-hairline);
+        background: #fafafa;
+        font-size: 11.5px;
+        color: var(--ink-muted);
+      }
+
+      .api-dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: #9ca3af;
+      }
+
+      .api-indicator--online {
+        border-color: #a7f3d0;
+        background: var(--accent-emerald-soft);
+        color: var(--accent-emerald);
+      }
+
+      .api-indicator--online .api-dot {
+        background: var(--accent-emerald);
+      }
+
+      .lang-toggle {
+        display: inline-flex;
+        padding: 2px;
+        background: var(--bg-subtle);
+        border: 1px solid var(--border-hairline);
+        border-radius: 6px;
+      }
+
+      .lang-btn {
+        border: none;
+        background: transparent;
+        padding: 3px 8px;
+        border-radius: 4px;
+        font-size: 11.5px;
+        font-weight: 600;
+        color: var(--ink-muted);
+      }
+
+      .lang-btn--active {
+        background: var(--bg-surface);
+        color: var(--ink-primary);
+        box-shadow: var(--shadow-xs);
+      }
+
+      .main-container {
+        width: 100%;
+        max-width: 1180px;
+        margin: 0 auto;
+        padding: 28px 24px 56px;
+        flex: 1;
+      }
+
+      @media (max-width: 720px) {
+        .navbar-inner {
+          padding: 0 14px;
+        }
+
+        .api-indicator {
+          display: none;
+        }
+
+        .main-container {
+          padding: 20px 14px 40px;
+        }
+      }
+    `,
+  ],
+})
+export class AppComponent implements OnInit {
+  readonly proposalService = inject(ProposalService);
+
+  readonly activeView = signal<ActiveView>('pipeline');
+  readonly locale = signal<Locale>('fr');
+  readonly selectedProposalId = signal<string | null>(null);
+
+  readonly selectedProposal = computed<Proposal | null>(() => {
+    const id = this.selectedProposalId();
+    if (!id) {
+      return null;
+    }
+    return this.proposalService.proposals().find((p) => p.id === id) ?? null;
+  });
+
+  ngOnInit(): void {
+    void this.proposalService.fetchProposals();
+  }
+
+  openProposal(proposal: Proposal): void {
+    this.selectedProposalId.set(proposal.id);
+    this.activeView.set('portal');
+  }
+
+  async handleGenerate(payload: GenerateProposalPayload): Promise<void> {
+    const created = await this.proposalService.generateProposal(payload);
+    this.selectedProposalId.set(created.id);
+    this.activeView.set('portal');
+  }
+
+  async handleSign(id: string, payload: SignProposalPayload): Promise<void> {
+    await this.proposalService.signProposal(id, payload);
+  }
+
+  async handlePayDeposit(id: string): Promise<void> {
+    await this.proposalService.payDeposit(id);
+  }
+
+  async handleStatusChange(id: string, status: DealStatus): Promise<void> {
+    await this.proposalService.updateStatus(id, status);
+  }
+}

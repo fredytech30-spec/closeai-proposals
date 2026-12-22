@@ -1,0 +1,13 @@
+from django.urls import path
+
+from proposals import views
+
+urlpatterns = [
+    path("health/", views.health_check, name="health-check"),
+    path("proposals/", views.proposal_list, name="proposal-list"),
+    path("proposals/generate/", views.proposal_generate, name="proposal-generate"),
+    path("proposals/<uuid:pk>/", views.proposal_detail, name="proposal-detail"),
+    path("proposals/<uuid:pk>/send/", views.proposal_send, name="proposal-send"),
+    path("proposals/<uuid:pk>/sign/", views.proposal_sign, name="proposal-sign"),
+    path("proposals/<uuid:pk>/pay-deposit/", views.proposal_pay_deposit, name="proposal-pay-deposit"),
+]

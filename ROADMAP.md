@@ -6,7 +6,7 @@
 - [x] [Backend] Add Django OpenAPI / JSON API documentation endpoint (`GET /api/schema/`)
 - [x] [Backend] Enrichir `models.py` (TextChoices, champs audit/signature_hash/version, CheckConstraints, `to_public_dict()`) et créer le modèle immuable `ProposalEvent` + migration `0002` — `backend/proposals/models.py`, `backend/proposals/migrations/`
 - [x] [Backend] Créer la hiérarchie `exceptions.py` et le mapping HTTP JSON propre (`400/401/403/404/409`) — `backend/proposals/exceptions.py`, `backend/proposals/views.py`
-- [ ] [Backend] Implémenter les tokens publics signés `TimestampSigner` (`make_public_token`, `verify_public_token`) + tests — `backend/proposals/tokens.py`, `backend/proposals/tests.py`
+- [x] [Backend] Implémenter les tokens publics signés `TimestampSigner` (`make_public_token`, `verify_public_token`) + tests — `backend/proposals/tokens.py`, `backend/proposals/tests.py`
 - [ ] [Backend] Extraire la couche `services.py` avec `transaction.atomic()`, `select_for_update()`, FSM explicite, hash SHA-256 de signature et journalisation `ProposalEvent` — `backend/proposals/services.py`, `backend/proposals/views.py`
 - [ ] [Backend] Sécuriser `generate_reference()` contre les collisions et ajouter `POST /api/proposals/<uuid:pk>/duplicate/` — `backend/proposals/engine.py`, `backend/proposals/services.py`, `backend/proposals/views.py`, `backend/proposals/urls.py`
 - [ ] [Backend] Implémenter l'édition live `PATCH /api/proposals/<uuid:pk>/` (métadonnées, `line_items`, `milestones = 100%`, optimistic locking `expected_version`, verrouillage post-signature `409`) — `backend/proposals/services.py`, `backend/proposals/views.py`

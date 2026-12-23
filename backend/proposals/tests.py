@@ -1,6 +1,7 @@
 from decimal import Decimal
 import json
 import os
+import re
 from unittest import mock
 import uuid
 
@@ -8,9 +9,10 @@ from django.core.exceptions import (
     PermissionDenied as DjangoPermissionDenied,
     ValidationError as DjangoValidationError,
 )
+from django.core.signing import TimestampSigner
 from django.db import IntegrityError, transaction
 from django.http import Http404, HttpRequest, JsonResponse
-from django.test import RequestFactory, TestCase
+from django.test import RequestFactory, TestCase, override_settings
 
 from proposals.exceptions import (
     AuthenticationError,
@@ -31,6 +33,11 @@ from proposals.exceptions import (
     exception_to_json_response,
 )
 from proposals.models import LineItem, Milestone, Proposal, ProposalEvent
+from proposals.tokens import (
+    PUBLIC_PORTAL_SALT,
+    make_public_token,
+    verify_public_token,
+)
 
 
 class CloseAIProposalAPITests(TestCase):
@@ -478,3 +485,70 @@ class ExceptionMappingAndHierarchyTests(TestCase):
         )
         self.assertEqual(res_resign.status_code, 409)
         self.assertEqual(res_resign.json()["code"], "invalid_state_transition")
+
+
+class PublicTokenSigningTests(TestCase):
+    def test_make_and_verify_public_token_roundtrip_for_uuid_and_str(self) -> None:
+        """make_public_token produces URL-safe signed tokens that verify back to the exact Proposal UUID."""
+        proposal_uuid = uuid.uuid4()
+
+        token_from_uuid = make_public_token(proposal_uuid)
+        token_from_upper_str = make_public_token(str(proposal_uuid).upper())
+
+        self.assertRegex(token_from_uuid, r"^[A-Za-z0-9_:-]+$")
+        self.assertEqual(verify_public_token(token_from_uuid), proposal_uuid)
+        self.assertEqual(verify_public_token(f"  {token_from_upper_str}  "), proposal_uuid)
+
+    def test_make_public_token_rejects_invalid_proposal_id(self) -> None:
+        """Non-UUID identifiers fail fast with ValidationError instead of signing garbage."""
+        for bad_id in ("", "   ", "not-a-uuid", None):
+            with self.assertRaises(ValidationError) as ctx:
+                make_public_token(bad_id)  # type: ignore[arg-type]
+            self.assertEqual(ctx.exception.status_code, 400)
+
+    def test_verify_public_token_rejects_tampered_malformed_and_wrong_salt_tokens(self) -> None:
+        """Tampered, malformed, empty, or cross-salt tokens raise InvalidTokenError (401)."""
+        proposal_uuid = uuid.uuid4()
+        valid_token = make_public_token(proposal_uuid)
+
+        tampered_sig = valid_token[:-1] + ("A" if valid_token[-1] != "A" else "B")
+        tampered_payload = f"{uuid.uuid4()}:{valid_token.split(':', 1)[1]}"
+        wrong_salt_token = TimestampSigner(salt="different.salt.v1").sign(str(proposal_uuid))
+        non_uuid_signed = TimestampSigner(salt=PUBLIC_PORTAL_SALT).sign("not-a-uuid")
+
+        for bad_token in ("", "   ", "malformed", tampered_sig, tampered_payload, wrong_salt_token, non_uuid_signed, None):
+            with self.assertRaises(InvalidTokenError) as ctx:
+                verify_public_token(bad_token)  # type: ignore[arg-type]
+            self.assertEqual(ctx.exception.status_code, 401)
+            self.assertEqual(ctx.exception.code, "invalid_token")
+
+    def test_verify_public_token_enforces_expiration_and_settings_ttl(self) -> None:
+        """Expired tokens raise ExpiredTokenError (401) while tokens within max_age verify cleanly."""
+        proposal_uuid = uuid.uuid4()
+
+        with mock.patch("django.core.signing.time.time", return_value=1_700_000_000.0):
+            token = make_public_token(proposal_uuid)
+
+        with mock.patch("django.core.signing.time.time", return_value=1_700_000_045.0):
+            self.assertEqual(verify_public_token(token, max_age=60), proposal_uuid)
+
+        with mock.patch("django.core.signing.time.time", return_value=1_700_000_065.0):
+            with self.assertRaises(ExpiredTokenError) as ctx:
+                verify_public_token(token, max_age=60)
+            self.assertEqual(ctx.exception.status_code, 401)
+            self.assertEqual(ctx.exception.code, "expired_token")
+
+        with override_settings(PUBLIC_PORTAL_TOKEN_MAX_AGE=30):
+            with mock.patch("django.core.signing.time.time", return_value=1_700_000_045.0):
+                with self.assertRaises(ExpiredTokenError):
+                    verify_public_token(token)
+
+    def test_verify_public_token_rejects_rotated_secret_key(self) -> None:
+        """Tokens signed under a previous SECRET_KEY are rejected with InvalidTokenError."""
+        proposal_uuid = uuid.uuid4()
+        with override_settings(SECRET_KEY="old-signing-secret-key"):
+            token = make_public_token(proposal_uuid)
+
+        with override_settings(SECRET_KEY="rotated-new-secret-key"):
+            with self.assertRaises(InvalidTokenError):
+                verify_public_token(token)

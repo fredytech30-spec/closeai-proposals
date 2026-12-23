@@ -3,7 +3,6 @@ import json
 
 from django.db import transaction
 from django.http import HttpRequest, JsonResponse
-from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_http_methods, require_POST
@@ -13,32 +12,95 @@ from proposals.engine import (
     generate_reference,
     seed_sample_proposals,
 )
+from proposals.exceptions import (
+    InvalidStateTransitionError,
+    MalformedPayloadError,
+    MissingFieldError,
+    ProposalNotFoundError,
+    ValidationError,
+    api_error_handler,
+)
 from proposals.models import LineItem, Milestone, Proposal
 
 
-def _parse_json_body(request: HttpRequest) -> tuple[dict | None, JsonResponse | None]:
+def _parse_json_body(request: HttpRequest) -> dict:
     if not request.body:
-        return {}, None
+        return {}
     try:
         data = json.loads(request.body.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        return None, JsonResponse({"error": "Invalid JSON payload."}, status=400)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise MalformedPayloadError("Invalid JSON payload.") from exc
     if not isinstance(data, dict):
-        return None, JsonResponse({"error": "JSON body must be an object."}, status=400)
-    return data, None
+        raise MalformedPayloadError("JSON body must be an object.")
+    return data
 
 
-def _to_decimal(value, default: Decimal) -> Decimal:
+def _extract_str(payload: dict, *keys: str) -> str:
+    for key in keys:
+        if key in payload and payload[key] is not None:
+            value = payload[key]
+            if not isinstance(value, str):
+                raise ValidationError(
+                    f"Field '{key}' must be a string.",
+                    details={"field": key},
+                )
+            stripped = value.strip()
+            if stripped:
+                return stripped
+    return ""
+
+
+def _to_decimal(value, default: Decimal, field_name: str) -> Decimal:
     if value is None or value == "":
         return default
+    if isinstance(value, bool):
+        raise ValidationError(
+            f"Field '{field_name}' must be a decimal number.",
+            details={"field": field_name},
+        )
     try:
         return Decimal(str(value))
-    except (InvalidOperation, ValueError):
+    except (InvalidOperation, ValueError) as exc:
+        raise ValidationError(
+            f"Field '{field_name}' must be a valid decimal number.",
+            details={"field": field_name},
+        ) from exc
+
+
+def _to_int(value, default: int, field_name: str) -> int:
+    if value is None or value == "":
         return default
+    if isinstance(value, bool):
+        raise ValidationError(
+            f"Field '{field_name}' must be an integer.",
+            details={"field": field_name},
+        )
+    try:
+        return int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValidationError(
+            f"Field '{field_name}' must be a valid integer.",
+            details={"field": field_name},
+        ) from exc
+
+
+def _get_proposal_or_raise(pk) -> Proposal:
+    proposal = (
+        Proposal.objects.prefetch_related("line_items", "milestones")
+        .filter(pk=pk)
+        .first()
+    )
+    if proposal is None:
+        raise ProposalNotFoundError(
+            f"Proposal '{pk}' was not found.",
+            details={"proposal_id": str(pk)},
+        )
+    return proposal
 
 
 @csrf_exempt
 @require_GET
+@api_error_handler
 def api_schema(request: HttpRequest) -> JsonResponse:
     """Return an OpenAPI 3.0.3 JSON specification for the CloseAI REST API."""
     return JsonResponse(
@@ -74,6 +136,7 @@ def api_schema(request: HttpRequest) -> JsonResponse:
 
 @csrf_exempt
 @require_GET
+@api_error_handler
 def health_check(request: HttpRequest) -> JsonResponse:
     return JsonResponse(
         {
@@ -86,6 +149,7 @@ def health_check(request: HttpRequest) -> JsonResponse:
 
 @csrf_exempt
 @require_GET
+@api_error_handler
 def proposal_list(request: HttpRequest) -> JsonResponse:
     seed_sample_proposals()
     proposals = Proposal.objects.prefetch_related("line_items", "milestones").all()
@@ -95,42 +159,29 @@ def proposal_list(request: HttpRequest) -> JsonResponse:
 
 @csrf_exempt
 @require_POST
+@api_error_handler
 def proposal_generate(request: HttpRequest) -> JsonResponse:
-    payload, error_response = _parse_json_body(request)
-    if error_response is not None:
-        return error_response
-    assert payload is not None
+    payload = _parse_json_body(request)
 
-    notes = (
-        payload.get("notes")
-        or payload.get("source_notes")
-        or payload.get("sourceNotes")
-        or ""
-    ).strip()
-    client_name = (
-        payload.get("client_name")
-        or payload.get("clientName")
-        or ""
-    ).strip()
-    client_company = (
-        payload.get("client_company")
-        or payload.get("clientCompany")
-        or ""
-    ).strip()
-    client_email = (
-        payload.get("client_email")
-        or payload.get("clientEmail")
-        or ""
-    ).strip()
-    currency = (payload.get("currency") or Proposal.CURRENCY_EUR).upper()
+    notes = _extract_str(payload, "notes", "source_notes", "sourceNotes")
+    client_name = _extract_str(payload, "client_name", "clientName")
+    client_company = _extract_str(payload, "client_company", "clientCompany")
+    client_email = _extract_str(payload, "client_email", "clientEmail")
+    currency = (_extract_str(payload, "currency") or Proposal.CURRENCY_EUR).upper()
     if currency not in {Proposal.CURRENCY_EUR, Proposal.CURRENCY_USD, Proposal.CURRENCY_XAF}:
         currency = Proposal.CURRENCY_EUR
-    lang = (payload.get("lang") or payload.get("language") or "en").strip()
+    lang = _extract_str(payload, "lang", "language") or "en"
 
     if not notes:
-        return JsonResponse({"error": "Call notes are required to generate a proposal."}, status=400)
+        raise MissingFieldError(
+            "Call notes are required to generate a proposal.",
+            details={"field": "notes"},
+        )
     if not client_name:
-        return JsonResponse({"error": "client_name is required."}, status=400)
+        raise MissingFieldError(
+            "client_name is required.",
+            details={"field": "client_name"},
+        )
 
     generated = generate_proposal_payload(
         notes=notes,
@@ -143,13 +194,35 @@ def proposal_generate(request: HttpRequest) -> JsonResponse:
     tax_rate = _to_decimal(
         payload.get("tax_rate", payload.get("taxRate", generated.get("tax_rate"))),
         Decimal("20.00"),
+        "tax_rate",
     )
-    deposit_percent = int(
-        payload.get("deposit_percent", payload.get("depositPercent", generated.get("deposit_percent", 30)))
+    if tax_rate < Decimal("0.00") or tax_rate > Decimal("100.00"):
+        raise ValidationError(
+            "tax_rate must be between 0 and 100.",
+            details={"field": "tax_rate"},
+        )
+
+    deposit_percent = _to_int(
+        payload.get("deposit_percent", payload.get("depositPercent", generated.get("deposit_percent", 30))),
+        30,
+        "deposit_percent",
     )
-    validity_days = int(
-        payload.get("validity_days", payload.get("validityDays", generated.get("validity_days", 14)))
+    if deposit_percent < 0 or deposit_percent > 100:
+        raise ValidationError(
+            "deposit_percent must be between 0 and 100.",
+            details={"field": "deposit_percent"},
+        )
+
+    validity_days = _to_int(
+        payload.get("validity_days", payload.get("validityDays", generated.get("validity_days", 14))),
+        14,
+        "validity_days",
     )
+    if validity_days < 1 or validity_days > 365:
+        raise ValidationError(
+            "validity_days must be between 1 and 365.",
+            details={"field": "validity_days"},
+        )
 
     with transaction.atomic():
         proposal = Proposal.objects.create(
@@ -173,8 +246,8 @@ def proposal_generate(request: HttpRequest) -> JsonResponse:
                 proposal=proposal,
                 title=str(item.get("title", "Consulting Service"))[:255],
                 description=str(item.get("description", "")),
-                quantity=_to_decimal(item.get("quantity"), Decimal("1.00")),
-                unit_price=_to_decimal(item.get("unit_price"), Decimal("0.00")),
+                quantity=_to_decimal(item.get("quantity"), Decimal("1.00"), "quantity"),
+                unit_price=_to_decimal(item.get("unit_price"), Decimal("0.00"), "unit_price"),
             )
             for item in generated.get("line_items", [])
         ]
@@ -186,7 +259,7 @@ def proposal_generate(request: HttpRequest) -> JsonResponse:
                 proposal=proposal,
                 title=str(ms.get("title", "Project Milestone"))[:255],
                 due_offset=str(ms.get("due_offset", ""))[:120],
-                percentage=int(ms.get("percentage", 30)),
+                percentage=_to_int(ms.get("percentage", 30), 30, "percentage"),
             )
             for ms in generated.get("milestones", [])
         ]
@@ -201,11 +274,9 @@ def proposal_generate(request: HttpRequest) -> JsonResponse:
 
 @csrf_exempt
 @require_http_methods(["GET", "DELETE"])
+@api_error_handler
 def proposal_detail(request: HttpRequest, pk) -> JsonResponse:
-    proposal = get_object_or_404(
-        Proposal.objects.prefetch_related("line_items", "milestones"),
-        pk=pk,
-    )
+    proposal = _get_proposal_or_raise(pk)
 
     if request.method == "DELETE":
         proposal_id = str(proposal.id)
@@ -217,16 +288,17 @@ def proposal_detail(request: HttpRequest, pk) -> JsonResponse:
 
 @csrf_exempt
 @require_POST
+@api_error_handler
 def proposal_send(request: HttpRequest, pk) -> JsonResponse:
-    proposal = get_object_or_404(
-        Proposal.objects.prefetch_related("line_items", "milestones"),
-        pk=pk,
-    )
+    proposal = _get_proposal_or_raise(pk)
 
     if proposal.status not in {Proposal.STATUS_DRAFT, Proposal.STATUS_SENT}:
-        return JsonResponse(
-            {"error": f"Cannot send proposal in status '{proposal.status}'."},
-            status=400,
+        raise InvalidStateTransitionError(
+            f"Cannot send proposal in status '{proposal.status}'.",
+            details={
+                "current_status": proposal.status,
+                "allowed_statuses": [Proposal.STATUS_DRAFT, Proposal.STATUS_SENT],
+            },
         )
 
     if proposal.status == Proposal.STATUS_DRAFT:
@@ -238,30 +310,25 @@ def proposal_send(request: HttpRequest, pk) -> JsonResponse:
 
 @csrf_exempt
 @require_POST
+@api_error_handler
 def proposal_sign(request: HttpRequest, pk) -> JsonResponse:
-    proposal = get_object_or_404(
-        Proposal.objects.prefetch_related("line_items", "milestones"),
-        pk=pk,
-    )
-
-    payload, error_response = _parse_json_body(request)
-    if error_response is not None:
-        return error_response
-    assert payload is not None
-
-    signer_name = (
-        payload.get("signerName")
-        or payload.get("signer_name")
-        or ""
-    ).strip()
+    proposal = _get_proposal_or_raise(pk)
+    payload = _parse_json_body(request)
+    signer_name = _extract_str(payload, "signerName", "signer_name")
 
     if not signer_name:
-        return JsonResponse({"error": "signerName is required to sign a proposal."}, status=400)
+        raise MissingFieldError(
+            "signerName is required to sign a proposal.",
+            details={"field": "signerName"},
+        )
 
     if proposal.status not in {Proposal.STATUS_DRAFT, Proposal.STATUS_SENT}:
-        return JsonResponse(
-            {"error": f"Proposal in status '{proposal.status}' cannot be signed."},
-            status=400,
+        raise InvalidStateTransitionError(
+            f"Proposal in status '{proposal.status}' cannot be signed.",
+            details={
+                "current_status": proposal.status,
+                "allowed_statuses": [Proposal.STATUS_DRAFT, Proposal.STATUS_SENT],
+            },
         )
 
     proposal.status = Proposal.STATUS_SIGNED
@@ -274,16 +341,17 @@ def proposal_sign(request: HttpRequest, pk) -> JsonResponse:
 
 @csrf_exempt
 @require_POST
+@api_error_handler
 def proposal_pay_deposit(request: HttpRequest, pk) -> JsonResponse:
-    proposal = get_object_or_404(
-        Proposal.objects.prefetch_related("line_items", "milestones"),
-        pk=pk,
-    )
+    proposal = _get_proposal_or_raise(pk)
 
     if proposal.status != Proposal.STATUS_SIGNED:
-        return JsonResponse(
-            {"error": "Proposal must be in SIGNED status before paying the deposit."},
-            status=400,
+        raise InvalidStateTransitionError(
+            "Proposal must be in SIGNED status before paying the deposit.",
+            details={
+                "current_status": proposal.status,
+                "required_status": Proposal.STATUS_SIGNED,
+            },
         )
 
     proposal.status = Proposal.STATUS_DEPOSIT_PAID

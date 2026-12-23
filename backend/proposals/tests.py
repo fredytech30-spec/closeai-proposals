@@ -2,10 +2,34 @@ from decimal import Decimal
 import json
 import os
 from unittest import mock
+import uuid
 
+from django.core.exceptions import (
+    PermissionDenied as DjangoPermissionDenied,
+    ValidationError as DjangoValidationError,
+)
 from django.db import IntegrityError, transaction
-from django.test import TestCase
+from django.http import Http404, HttpRequest, JsonResponse
+from django.test import RequestFactory, TestCase
 
+from proposals.exceptions import (
+    AuthenticationError,
+    CloseAIError,
+    ConflictError,
+    ExpiredTokenError,
+    InvalidStateTransitionError,
+    InvalidTokenError,
+    MalformedPayloadError,
+    MissingFieldError,
+    NotFoundError,
+    PermissionDeniedError,
+    ProposalLockedError,
+    ProposalNotFoundError,
+    ValidationError,
+    VersionConflictError,
+    api_error_handler,
+    exception_to_json_response,
+)
 from proposals.models import LineItem, Milestone, Proposal, ProposalEvent
 
 
@@ -139,20 +163,23 @@ class CloseAIProposalAPITests(TestCase):
             currency=Proposal.CURRENCY_EUR,
         )
 
-        # Reject pay-deposit in DRAFT
+        # Reject pay-deposit in DRAFT (409 Conflict)
         res_draft = self._post_json(f"/api/proposals/{proposal.id}/pay-deposit/", {})
-        self.assertEqual(res_draft.status_code, 400)
+        self.assertEqual(res_draft.status_code, 409)
+        self.assertEqual(res_draft.json()["code"], "invalid_state_transition")
         proposal.refresh_from_db()
         self.assertEqual(proposal.status, Proposal.STATUS_DRAFT)
 
-        # Move to SENT and still reject pay-deposit
+        # Move to SENT and still reject pay-deposit (409 Conflict)
         self._post_json(f"/api/proposals/{proposal.id}/send/", {})
         res_sent = self._post_json(f"/api/proposals/{proposal.id}/pay-deposit/", {})
-        self.assertEqual(res_sent.status_code, 400)
+        self.assertEqual(res_sent.status_code, 409)
+        self.assertEqual(res_sent.json()["code"], "invalid_state_transition")
 
-        # Reject sign without signerName
+        # Reject sign without signerName (400 Bad Request)
         res_bad_sign = self._post_json(f"/api/proposals/{proposal.id}/sign/", {"signerName": "   "})
         self.assertEqual(res_bad_sign.status_code, 400)
+        self.assertEqual(res_bad_sign.json()["code"], "missing_field")
 
         proposal.refresh_from_db()
         self.assertEqual(proposal.status, Proposal.STATUS_SENT)
@@ -345,3 +372,109 @@ class ProposalModelHardeningTests(TestCase):
         # Parent proposal deletion cascades cleanly
         proposal.delete()
         self.assertEqual(ProposalEvent.objects.filter(pk=event.pk).count(), 0)
+
+
+class ExceptionMappingAndHierarchyTests(TestCase):
+    def _post_raw(self, url: str, body: str):
+        return self.client.post(url, data=body, content_type="application/json")
+
+    def test_exception_hierarchy_status_codes_and_json_envelope(self) -> None:
+        """All domain exceptions and mapped Django exceptions yield structured JSON for 400/401/403/404/409."""
+        cases = [
+            (ValidationError("bad input"), 400, "validation_error"),
+            (MalformedPayloadError(), 400, "malformed_payload"),
+            (MissingFieldError("notes missing", details={"field": "notes"}), 400, "missing_field"),
+            (AuthenticationError(), 401, "authentication_required"),
+            (InvalidTokenError(), 401, "invalid_token"),
+            (ExpiredTokenError(), 401, "expired_token"),
+            (PermissionDeniedError(), 403, "permission_denied"),
+            (NotFoundError(), 404, "not_found"),
+            (ProposalNotFoundError(), 404, "proposal_not_found"),
+            (ConflictError(), 409, "conflict"),
+            (InvalidStateTransitionError(), 409, "invalid_state_transition"),
+            (VersionConflictError(), 409, "version_conflict"),
+            (ProposalLockedError(), 409, "proposal_locked"),
+            (DjangoValidationError(["Invalid tax rate"]), 400, "validation_error"),
+            (DjangoPermissionDenied("Forbidden"), 403, "permission_denied"),
+            (Http404("Missing item"), 404, "not_found"),
+            (IntegrityError("UNIQUE constraint failed"), 409, "conflict"),
+        ]
+
+        factory = RequestFactory()
+        for exc, expected_status, expected_code in cases:
+            res = exception_to_json_response(exc)
+            self.assertEqual(res.status_code, expected_status)
+            body = json.loads(res.content)
+            self.assertEqual(body["status"], expected_status)
+            self.assertEqual(body["code"], expected_code)
+            self.assertTrue(body["error"])
+
+            @api_error_handler
+            def _boom(_request: HttpRequest, _exc=exc) -> JsonResponse:
+                raise _exc
+
+            decorated_res = _boom(factory.get("/"))
+            self.assertEqual(decorated_res.status_code, expected_status)
+            self.assertEqual(json.loads(decorated_res.content)["code"], expected_code)
+
+        self.assertTrue(issubclass(InvalidTokenError, CloseAIError))
+        self.assertTrue(issubclass(ProposalLockedError, ConflictError))
+
+    def test_views_return_structured_json_for_400_404_and_409(self) -> None:
+        """Endpoints return structured JSON error payloads for malformed, missing, not-found, and conflict requests."""
+        missing_id = uuid.uuid4()
+        res_404 = self.client.get(f"/api/proposals/{missing_id}/")
+        self.assertEqual(res_404.status_code, 404)
+        self.assertEqual(res_404["Content-Type"], "application/json")
+        body_404 = res_404.json()
+        self.assertEqual(body_404["code"], "proposal_not_found")
+        self.assertEqual(body_404["status"], 404)
+        self.assertEqual(body_404["details"]["proposal_id"], str(missing_id))
+
+        # 400 malformed JSON & non-object JSON
+        res_bad_json = self._post_raw("/api/proposals/generate/", "{broken json")
+        self.assertEqual(res_bad_json.status_code, 400)
+        self.assertEqual(res_bad_json.json()["code"], "malformed_payload")
+
+        res_list_json = self._post_raw("/api/proposals/generate/", '["not", "an", "object"]')
+        self.assertEqual(res_list_json.status_code, 400)
+        self.assertEqual(res_list_json.json()["code"], "malformed_payload")
+
+        # 400 validation errors on numeric bounds & non-string field
+        res_bad_tax = self._post_raw(
+            "/api/proposals/generate/",
+            json.dumps(
+                {
+                    "notes": "Build an API portal",
+                    "client_name": "Alice",
+                    "tax_rate": "150",
+                }
+            ),
+        )
+        self.assertEqual(res_bad_tax.status_code, 400)
+        self.assertEqual(res_bad_tax.json()["code"], "validation_error")
+
+        res_bad_type = self._post_raw(
+            "/api/proposals/generate/",
+            json.dumps({"notes": "Valid notes", "client_name": ["Alice"]}),
+        )
+        self.assertEqual(res_bad_type.status_code, 400)
+        self.assertEqual(res_bad_type.json()["code"], "validation_error")
+
+        # 409 conflict when signing or re-sending an already signed proposal
+        proposal = Proposal.objects.create(
+            reference="CL-2026-960",
+            title="Conflict Guardrails",
+            client_name="Lucas Martin",
+            status=Proposal.Status.SIGNED,
+        )
+        res_resend = self._post_raw(f"/api/proposals/{proposal.id}/send/", "{}")
+        self.assertEqual(res_resend.status_code, 409)
+        self.assertEqual(res_resend.json()["code"], "invalid_state_transition")
+
+        res_resign = self._post_raw(
+            f"/api/proposals/{proposal.id}/sign/",
+            json.dumps({"signerName": "Lucas Martin"}),
+        )
+        self.assertEqual(res_resign.status_code, 409)
+        self.assertEqual(res_resign.json()["code"], "invalid_state_transition")

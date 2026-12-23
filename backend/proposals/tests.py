@@ -1,10 +1,15 @@
+import importlib.util
 from decimal import Decimal
 import json
+import logging
 import os
+from pathlib import Path
 import re
 from unittest import mock
 import uuid
 
+from django.conf import settings
+from django.core.cache import caches
 from django.core.exceptions import (
     PermissionDenied as DjangoPermissionDenied,
     ValidationError as DjangoValidationError,
@@ -552,3 +557,136 @@ class PublicTokenSigningTests(TestCase):
         with override_settings(SECRET_KEY="rotated-new-secret-key"):
             with self.assertRaises(InvalidTokenError):
                 verify_public_token(token)
+
+
+class SettingsHardeningTests(TestCase):
+    @staticmethod
+    def _load_settings_module(env_overrides: dict[str, str]):
+        settings_path = Path(settings.BASE_DIR) / "closeai_backend" / "settings.py"
+        spec = importlib.util.spec_from_file_location("_test_closeai_settings", settings_path)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(os.environ, env_overrides, clear=False):
+            spec.loader.exec_module(module)
+        return module
+
+    def test_caches_configured_with_locmem_and_supports_atomic_roundtrip(self) -> None:
+        """Default cache uses LocMemCache with bounded MAX_ENTRIES and supports set/get/incr."""
+        default_cache_cfg = settings.CACHES["default"]
+        self.assertEqual(
+            default_cache_cfg["BACKEND"],
+            "django.core.cache.backends.locmem.LocMemCache",
+        )
+        self.assertGreaterEqual(default_cache_cfg["TIMEOUT"], 1)
+        self.assertGreaterEqual(default_cache_cfg["OPTIONS"]["MAX_ENTRIES"], 100)
+
+        cache = caches["default"]
+        cache_key = f"closeai-test-{uuid.uuid4()}"
+        cache.set(cache_key, 1, timeout=30)
+        self.assertEqual(cache.get(cache_key), 1)
+        self.assertEqual(cache.incr(cache_key), 2)
+        cache.delete(cache_key)
+        self.assertIsNone(cache.get(cache_key))
+
+    def test_structured_logging_configuration_and_format(self) -> None:
+        """LOGGING configures structured key=value format and non-propagating app loggers."""
+        logging_cfg = settings.LOGGING
+        self.assertEqual(logging_cfg["version"], 1)
+        self.assertFalse(logging_cfg["disable_existing_loggers"])
+        self.assertIn("structured", logging_cfg["formatters"])
+        fmt = logging_cfg["formatters"]["structured"]["format"]
+        for token in ("level=%(levelname)s", "logger=%(name)s", "message=%(message)s"):
+            self.assertIn(token, fmt)
+
+        for logger_name in ("django", "django.request", "closeai", "proposals"):
+            self.assertIn(logger_name, logging_cfg["loggers"])
+            self.assertFalse(logging_cfg["loggers"][logger_name]["propagate"])
+
+        formatter = logging.Formatter(
+            fmt=fmt,
+            datefmt=logging_cfg["formatters"]["structured"]["datefmt"],
+        )
+        record = logging.LogRecord(
+            name="proposals",
+            level=logging.INFO,
+            pathname=__file__,
+            lineno=1,
+            msg="proposal_signed",
+            args=(),
+            exc_info=None,
+        )
+        rendered = formatter.format(record)
+        self.assertIn("level=INFO logger=proposals", rendered)
+        self.assertIn("message=proposal_signed", rendered)
+
+    def test_env_parsers_enforce_bounds_and_safe_fallbacks(self) -> None:
+        """Boolean, integer, and CSV environment parsers handle invalid values safely."""
+        from closeai_backend import settings as live_settings
+
+        with mock.patch.dict(os.environ, {"_TEST_BOOL": " true ", "_TEST_INT": "0", "_TEST_CSV": " , "}, clear=False):
+            self.assertTrue(live_settings._parse_bool_env("_TEST_BOOL", False))
+            self.assertEqual(live_settings._parse_int_env("_TEST_INT", 120, minimum=1), 120)
+            self.assertEqual(
+                live_settings._parse_csv_env("_TEST_CSV", ["http://localhost:4200"]),
+                ["http://localhost:4200"],
+            )
+
+        with mock.patch.dict(os.environ, {"_TEST_BOOL": "off", "_TEST_INT": "not-an-int"}, clear=False):
+            self.assertFalse(live_settings._parse_bool_env("_TEST_BOOL", True))
+            self.assertEqual(live_settings._parse_int_env("_TEST_INT", 60, minimum=1), 60)
+
+        with mock.patch.dict(os.environ, {"_TEST_BOOL": "maybe", "_TEST_INT": "45"}, clear=False):
+            self.assertTrue(live_settings._parse_bool_env("_TEST_BOOL", True))
+            self.assertEqual(live_settings._parse_int_env("_TEST_INT", 60, minimum=1), 45)
+
+    def test_settings_loads_cors_rate_limit_cache_and_logging_from_environment(self) -> None:
+        """Environment variables cleanly configure production CORS, Rate-Limit, Cache, and Logging."""
+        mod = self._load_settings_module(
+            {
+                "DJANGO_DEBUG": "0",
+                "DJANGO_ALLOWED_HOSTS": "api.closeai.io, closeai.internal",
+                "CORS_ALLOWED_ORIGINS": "https://app.closeai.io, https://portal.closeai.io",
+                "CORS_ALLOW_ALL_ORIGINS": "false",
+                "RATE_LIMIT_ENABLED": "1",
+                "RATE_LIMIT_REQUESTS": "250",
+                "RATE_LIMIT_WINDOW_SECONDS": "120",
+                "RATE_LIMIT_EXEMPT_PATHS": "/api/health/, /api/schema/",
+                "CACHE_DEFAULT_TIMEOUT": "600",
+                "CACHE_MAX_ENTRIES": "10000",
+                "PUBLIC_PORTAL_TOKEN_MAX_AGE": "86400",
+                "DJANGO_LOG_LEVEL": "warning",
+            }
+        )
+
+        self.assertFalse(mod.DEBUG)
+        self.assertEqual(mod.ALLOWED_HOSTS, ["api.closeai.io", "closeai.internal"])
+        self.assertEqual(
+            mod.CORS_ALLOWED_ORIGINS,
+            ["https://app.closeai.io", "https://portal.closeai.io"],
+        )
+        self.assertFalse(mod.CORS_ALLOW_ALL_ORIGINS)
+        self.assertTrue(mod.RATE_LIMIT_ENABLED)
+        self.assertEqual(mod.RATE_LIMIT_REQUESTS, 250)
+        self.assertEqual(mod.RATE_LIMIT_WINDOW_SECONDS, 120)
+        self.assertEqual(mod.RATE_LIMIT_EXEMPT_PATHS, ["/api/health/", "/api/schema/"])
+        self.assertEqual(mod.CACHES["default"]["TIMEOUT"], 600)
+        self.assertEqual(mod.CACHES["default"]["OPTIONS"]["MAX_ENTRIES"], 10000)
+        self.assertEqual(mod.PUBLIC_PORTAL_TOKEN_MAX_AGE, 86400)
+        self.assertEqual(mod.LOG_LEVEL, "WARNING")
+        self.assertEqual(mod.LOGGING["loggers"]["proposals"]["level"], "WARNING")
+
+    def test_settings_invalid_log_level_and_production_defaults(self) -> None:
+        """Invalid DJANGO_LOG_LEVEL falls back to INFO and DEBUG=0 restricts default hosts & CORS."""
+        mod = self._load_settings_module(
+            {
+                "DJANGO_DEBUG": "false",
+                "DJANGO_LOG_LEVEL": "VERBOSE",
+                "DJANGO_ALLOWED_HOSTS": "",
+                "CORS_ALLOW_ALL_ORIGINS": "",
+            }
+        )
+
+        self.assertFalse(mod.DEBUG)
+        self.assertEqual(mod.ALLOWED_HOSTS, ["localhost", "127.0.0.1"])
+        self.assertFalse(mod.CORS_ALLOW_ALL_ORIGINS)
+        self.assertEqual(mod.LOG_LEVEL, "INFO")

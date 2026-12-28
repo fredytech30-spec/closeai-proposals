@@ -162,10 +162,23 @@ class Proposal(models.Model):
             "deposit_amount": float(deposit_amount),
         }
 
+    def _resolve_events_count(self) -> int:
+        prefetched = getattr(self, "_prefetched_objects_cache", None)
+        if prefetched and "events" in prefetched:
+            return len(prefetched["events"])
+        annotated = getattr(self, "_events_count", None)
+        if annotated is not None:
+            return int(annotated)
+        return self.events.count()
+
     def to_dict(self) -> dict:
+        from proposals.tokens import make_public_token
+
         data = self._base_serialized_dict()
         data["source_notes"] = self.source_notes
         data["signed_ip"] = self.signed_ip
+        data["public_token"] = make_public_token(self.id)
+        data["events_count"] = self._resolve_events_count()
         return data
 
     def to_public_dict(self) -> dict:

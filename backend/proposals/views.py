@@ -17,6 +17,7 @@ from proposals.services import (
     duplicate_proposal,
     generate_proposal,
     get_proposal,
+    list_proposal_events,
     list_proposals,
     pay_proposal_deposit,
     send_proposal,
@@ -112,6 +113,9 @@ def api_schema(request: HttpRequest) -> JsonResponse:
                 "/api/proposals/{id}/duplicate/": {
                     "post": {"summary": "Duplicate a proposal into a fresh DRAFT"}
                 },
+                "/api/proposals/{id}/events/": {
+                    "get": {"summary": "Retrieve the immutable audit event timeline for a proposal"}
+                },
                 "/api/proposals/{id}/send/": {"post": {"summary": "Mark proposal as SENT"}},
                 "/api/proposals/{id}/sign/": {
                     "post": {"summary": "Record binding client e-signature (SIGNED)"}
@@ -204,6 +208,28 @@ def proposal_detail(request: HttpRequest, pk) -> JsonResponse:
 def proposal_duplicate(request: HttpRequest, pk) -> JsonResponse:
     duplicated = duplicate_proposal(pk, client_ip=_extract_client_ip(request))
     return JsonResponse(duplicated.to_dict(), status=201)
+
+
+@csrf_exempt
+@require_GET
+@api_error_handler
+def proposal_events(request: HttpRequest, pk) -> JsonResponse:
+    proposal, events, total_count = list_proposal_events(
+        pk,
+        event_type=request.GET.get("event_type"),
+        order=request.GET.get("order") or "desc",
+        limit=request.GET.get("limit"),
+    )
+    serialized = [event.to_dict() for event in events]
+    return JsonResponse(
+        {
+            "proposal_id": str(proposal.id),
+            "reference": proposal.reference,
+            "count": len(serialized),
+            "total_count": total_count,
+            "events": serialized,
+        }
+    )
 
 
 @csrf_exempt

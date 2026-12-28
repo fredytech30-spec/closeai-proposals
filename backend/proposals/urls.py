@@ -9,6 +9,7 @@ urlpatterns = [
     path("proposals/generate/", views.proposal_generate, name="proposal-generate"),
     path("proposals/<uuid:pk>/", views.proposal_detail, name="proposal-detail"),
     path("proposals/<uuid:pk>/duplicate/", views.proposal_duplicate, name="proposal-duplicate"),
+    path("proposals/<uuid:pk>/events/", views.proposal_events, name="proposal-events"),
     path("proposals/<uuid:pk>/send/", views.proposal_send, name="proposal-send"),
     path("proposals/<uuid:pk>/sign/", views.proposal_sign, name="proposal-sign"),
     path("proposals/<uuid:pk>/pay-deposit/", views.proposal_pay_deposit, name="proposal-pay-deposit"),

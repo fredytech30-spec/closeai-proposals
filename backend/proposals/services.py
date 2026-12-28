@@ -10,7 +10,7 @@ from typing import Any
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.validators import validate_email
 from django.db import IntegrityError, transaction
-from django.db.models import prefetch_related_objects
+from django.db.models import Count, prefetch_related_objects
 from django.utils import timezone
 
 from proposals.engine import (
@@ -190,9 +190,10 @@ def _get_locked_proposal_or_raise(pk) -> Proposal:
 
 
 def get_proposal(pk) -> Proposal:
-    """Fetch a single proposal with prefetched line items and milestones, or raise 404."""
+    """Fetch a single proposal with prefetched line items, milestones, and annotated events_count, or raise 404."""
     proposal = (
         Proposal.objects.prefetch_related("line_items", "milestones")
+        .annotate(_events_count=Count("events", distinct=True))
         .filter(pk=pk)
         .first()
     )
@@ -208,7 +209,66 @@ def list_proposals(*, seed_if_empty: bool = True) -> list[Proposal]:
     """Return all proposals ordered by newest first, seeding sample deals on empty DB."""
     if seed_if_empty:
         seed_sample_proposals()
-    return list(Proposal.objects.prefetch_related("line_items", "milestones").all())
+    return list(
+        Proposal.objects.prefetch_related("line_items", "milestones")
+        .annotate(_events_count=Count("events", distinct=True))
+        .all()
+    )
+
+
+def list_proposal_events(
+    pk,
+    *,
+    event_type: str | None = None,
+    order: str = "desc",
+    limit: Any = None,
+) -> tuple[Proposal, list[ProposalEvent], int]:
+    """Return a proposal's immutable audit timeline with optional event_type, ordering, and limit."""
+    proposal = Proposal.objects.filter(pk=pk).first()
+    if proposal is None:
+        raise ProposalNotFoundError(
+            f"Proposal '{pk}' was not found.",
+            details={"proposal_id": str(pk)},
+        )
+
+    queryset = ProposalEvent.objects.filter(proposal_id=proposal.id)
+
+    if event_type is not None and event_type.strip():
+        normalized_type = event_type.strip().upper()
+        if normalized_type not in ProposalEvent.EventType.values:
+            raise ValidationError(
+                f"Unsupported event_type '{normalized_type}'.",
+                details={
+                    "field": "event_type",
+                    "allowed": list(ProposalEvent.EventType.values),
+                },
+            )
+        queryset = queryset.filter(event_type=normalized_type)
+
+    normalized_order = (order or "desc").strip().lower()
+    if normalized_order == "desc":
+        queryset = queryset.order_by("-created_at", "-id")
+    elif normalized_order == "asc":
+        queryset = queryset.order_by("created_at", "id")
+    else:
+        raise ValidationError(
+            "Field 'order' must be 'asc' or 'desc'.",
+            details={"field": "order", "allowed": ["asc", "desc"]},
+        )
+
+    if limit is not None and str(limit).strip() != "":
+        parsed_limit = _to_strict_int(limit, "limit")
+        if parsed_limit < 1 or parsed_limit > 200:
+            raise ValidationError(
+                "Field 'limit' must be between 1 and 200.",
+                details={"field": "limit"},
+            )
+        total_count = queryset.count()
+        events = list(queryset[:parsed_limit])
+        return proposal, events, total_count
+
+    events = list(queryset)
+    return proposal, events, len(events)
 
 
 def delete_proposal(pk, *, actor: str = "studio") -> str:
@@ -1121,6 +1181,7 @@ def update_proposal(
             ip_address=client_ip,
             payload=event_payload,
         )
+        hydrated._events_count = int(getattr(hydrated, "_events_count", 0) or 0) + 1
 
     logger.info(
         "proposal_updated id=%s reference=%s version=%s fields=%s",

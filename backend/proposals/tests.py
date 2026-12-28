@@ -1348,3 +1348,170 @@ class ProposalPatchLiveEditTests(TestCase):
         # OpenAPI schema includes PATCH operation
         schema_res = self.client.get("/api/schema/")
         self.assertIn("patch", schema_res.json()["paths"]["/api/proposals/{id}/"])
+
+
+class ProposalEventsAndSerializationTests(TestCase):
+    def test_to_dict_includes_public_token_and_events_count_while_to_public_dict_excludes_them(
+        self,
+    ) -> None:
+        """to_dict() includes verifiable public_token and events_count; to_public_dict() omits internal/minted fields."""
+        proposal = Proposal.objects.create(
+            reference="CL-2026-801",
+            title="Serialization Audit",
+            client_name="Claire Moreau",
+            source_notes="Confidential internal notes.",
+            signed_ip="203.0.113.10",
+        )
+        ProposalEvent.objects.create(
+            proposal=proposal,
+            event_type=ProposalEvent.EventType.CREATED,
+            actor="studio",
+        )
+        ProposalEvent.objects.create(
+            proposal=proposal,
+            event_type=ProposalEvent.EventType.SENT,
+            actor="studio",
+        )
+
+        full_dict = proposal.to_dict()
+        self.assertEqual(full_dict["events_count"], 2)
+        self.assertEqual(verify_public_token(full_dict["public_token"]), proposal.id)
+
+        public_dict = proposal.to_public_dict()
+        self.assertNotIn("source_notes", public_dict)
+        self.assertNotIn("signed_ip", public_dict)
+        self.assertNotIn("public_token", public_dict)
+        self.assertNotIn("events_count", public_dict)
+
+    def test_list_and_patch_include_accurate_events_count_without_n_plus_one(self) -> None:
+        """GET /api/proposals/ annotates events_count with constant queries and PATCH increments events_count."""
+        p1 = Proposal.objects.create(reference="CL-2026-802", title="Deal 1", client_name="A")
+        p2 = Proposal.objects.create(reference="CL-2026-803", title="Deal 2", client_name="B")
+        p3 = Proposal.objects.create(reference="CL-2026-804", title="Deal 3", client_name="C")
+
+        ProposalEvent.objects.create(proposal=p1, event_type=ProposalEvent.EventType.CREATED)
+        ProposalEvent.objects.create(proposal=p1, event_type=ProposalEvent.EventType.SENT)
+        ProposalEvent.objects.create(proposal=p2, event_type=ProposalEvent.EventType.CREATED)
+
+        with self.assertNumQueries(4):
+            # 1) Proposal.objects.exists() in seed_sample_proposals()
+            # 2) Annotated Proposal list query
+            # 3) Prefetch line_items
+            # 4) Prefetch milestones
+            list_res = self.client.get("/api/proposals/")
+
+        self.assertEqual(list_res.status_code, 200)
+        by_id = {item["id"]: item for item in list_res.json()["proposals"]}
+        self.assertEqual(by_id[str(p1.id)]["events_count"], 2)
+        self.assertEqual(by_id[str(p2.id)]["events_count"], 1)
+        self.assertEqual(by_id[str(p3.id)]["events_count"], 0)
+        self.assertEqual(verify_public_token(by_id[str(p1.id)]["public_token"]), p1.id)
+
+        patch_res = self.client.patch(
+            f"/api/proposals/{p1.id}/",
+            data=json.dumps({"expected_version": 1, "title": "Deal 1 Updated"}),
+            content_type="application/json",
+        )
+        self.assertEqual(patch_res.status_code, 200)
+        self.assertEqual(patch_res.json()["events_count"], 3)
+
+    def test_proposal_events_endpoint_timeline_filters_ordering_and_errors(self) -> None:
+        """GET /api/proposals/<uuid>/events/ returns immutable audit timeline with filtering, ordering, and limits."""
+        with mock.patch.dict(os.environ, {"GROQ_API_KEY": ""}, clear=False):
+            gen_res = self.client.post(
+                "/api/proposals/generate/",
+                data=json.dumps(
+                    {
+                        "notes": "Discovery call for analytics cockpit, budget 12,000 EUR.",
+                        "client_name": "Nadia Benali",
+                        "client_company": "Atlas Ops",
+                        "currency": "EUR",
+                    }
+                ),
+                content_type="application/json",
+            )
+        self.assertEqual(gen_res.status_code, 201)
+        proposal_id = gen_res.json()["id"]
+        self.assertEqual(gen_res.json()["events_count"], 1)
+
+        self.assertEqual(
+            self.client.patch(
+                f"/api/proposals/{proposal_id}/",
+                data=json.dumps({"title": "Atlas Analytics Platform"}),
+                content_type="application/json",
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.post(f"/api/proposals/{proposal_id}/send/", data="{}", content_type="application/json").status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.post(
+                f"/api/proposals/{proposal_id}/sign/",
+                data=json.dumps({"signerName": "Nadia Benali"}),
+                content_type="application/json",
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.post(
+                f"/api/proposals/{proposal_id}/pay-deposit/",
+                data="{}",
+                content_type="application/json",
+            ).status_code,
+            200,
+        )
+
+        # Default timeline (desc)
+        res_all = self.client.get(f"/api/proposals/{proposal_id}/events/")
+        self.assertEqual(res_all.status_code, 200)
+        body = res_all.json()
+        self.assertEqual(body["proposal_id"], proposal_id)
+        self.assertEqual(body["count"], 5)
+        self.assertEqual(body["total_count"], 5)
+        self.assertEqual(len(body["events"]), 5)
+
+        # Chronological ordering (asc) and limit pagination metadata
+        res_asc_limit = self.client.get(f"/api/proposals/{proposal_id}/events/?order=asc&limit=2")
+        self.assertEqual(res_asc_limit.status_code, 200)
+        asc_body = res_asc_limit.json()
+        self.assertEqual(asc_body["count"], 2)
+        self.assertEqual(asc_body["total_count"], 5)
+        self.assertEqual(
+            [ev["event_type"] for ev in asc_body["events"]],
+            [ProposalEvent.EventType.CREATED, ProposalEvent.EventType.UPDATED],
+        )
+
+        # Event type filtering (case-insensitive)
+        res_signed = self.client.get(f"/api/proposals/{proposal_id}/events/?event_type=signed")
+        self.assertEqual(res_signed.status_code, 200)
+        signed_body = res_signed.json()
+        self.assertEqual(signed_body["count"], 1)
+        self.assertEqual(signed_body["total_count"], 1)
+        self.assertEqual(signed_body["events"][0]["event_type"], ProposalEvent.EventType.SIGNED)
+        self.assertEqual(signed_body["events"][0]["actor"], "Nadia Benali")
+
+        # Validation errors for bad query params
+        for bad_qs in (
+            "event_type=UNKNOWN",
+            "order=sideways",
+            "limit=0",
+            "limit=201",
+            "limit=abc",
+        ):
+            bad_res = self.client.get(f"/api/proposals/{proposal_id}/events/?{bad_qs}")
+            self.assertEqual(bad_res.status_code, 400, msg=f"Expected 400 for {bad_qs}")
+            self.assertEqual(bad_res.json()["code"], "validation_error")
+
+        # 404 on unknown proposal and 405 on POST
+        res_404 = self.client.get(f"/api/proposals/{uuid.uuid4()}/events/")
+        self.assertEqual(res_404.status_code, 404)
+        self.assertEqual(res_404.json()["code"], "proposal_not_found")
+
+        res_405 = self.client.post(f"/api/proposals/{proposal_id}/events/", data="{}", content_type="application/json")
+        self.assertEqual(res_405.status_code, 405)
+
+        # OpenAPI schema includes events endpoint
+        schema_res = self.client.get("/api/schema/")
+        self.assertIn("/api/proposals/{id}/events/", schema_res.json()["paths"])

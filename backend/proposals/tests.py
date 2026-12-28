@@ -37,7 +37,9 @@ from proposals.exceptions import (
     api_error_handler,
     exception_to_json_response,
 )
+from proposals.engine import generate_reference
 from proposals.models import LineItem, Milestone, Proposal, ProposalEvent
+from proposals.services import duplicate_proposal, generate_proposal
 from proposals.tokens import (
     PUBLIC_PORTAL_SALT,
     make_public_token,
@@ -906,8 +908,167 @@ class ProposalServicesAndAuditTests(TestCase):
                 ProposalEvent.EventType.DEPOSIT_PAID,
             ],
         )
-        self.assertFalse(events[1][2]["idempotent"])
-        self.assertTrue(events[2][2]["idempotent"])
+        # Two SENT events may share identical microsecond timestamps on SQLite/Windows.
+        self.assertCountEqual(
+            [events[1][2]["idempotent"], events[2][2]["idempotent"]],
+            [False, True],
+        )
         self.assertEqual(events[3][1], "Nora Chevalier")
         self.assertIn("signature_hash", events[3][2])
         self.assertEqual(events[4][2]["deposit_percent"], 30)
+
+
+class ReferenceGenerationAndDuplicateTests(TestCase):
+    def test_generate_reference_handles_suffixed_refs_and_contention_attempts(self) -> None:
+        """generate_reference parses suffixed references and generates collision-safe references."""
+        first = generate_reference()
+        self.assertRegex(first, r"^CL-\d{4}-001$")
+
+        Proposal.objects.create(
+            reference=first,
+            title="Existing Deal",
+            client_name="Claire Moreau",
+        )
+        suffixed_ref = f"{first}-ABCD"
+        Proposal.objects.create(
+            reference=suffixed_ref,
+            title="Contended Deal",
+            client_name="Claire Moreau",
+        )
+
+        next_seq = generate_reference()
+        self.assertRegex(next_seq, r"^CL-\d{4}-002$")
+
+        # Contention attempt > 0 yields a suffixed token not present in DB and within 32 chars.
+        contended = generate_reference(attempt=1)
+        self.assertRegex(contended, r"^CL-\d{4}-\d{3}-[0-9A-F]{4}$")
+        self.assertLessEqual(len(contended), 32)
+        self.assertNotIn(contended, {first, suffixed_ref})
+
+    def test_generate_proposal_retries_on_reference_integrity_collision(self) -> None:
+        """_create_proposal_with_unique_reference recovers cleanly from concurrent reference collision."""
+        year = 2026
+        colliding_ref = f"CL-{year}-991"
+        Proposal.objects.create(
+            reference=colliding_ref,
+            title="Winner Deal",
+            client_name="Alice",
+        )
+
+        calls = 0
+
+        def _flaky_generate_reference(*, attempt: int = 0, max_attempts: int = 8) -> str:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return colliding_ref
+            return f"CL-{year}-992-SAFE"
+
+        with mock.patch("proposals.services.generate_reference", side_effect=_flaky_generate_reference):
+            proposal, _ = generate_proposal(
+                notes="Build a billing dashboard for 10,000 EUR",
+                client_name="Bob Martin",
+                currency=Proposal.Currency.EUR,
+            )
+
+        self.assertEqual(calls, 2)
+        self.assertEqual(proposal.reference, f"CL-{year}-992-SAFE")
+        self.assertEqual(Proposal.objects.filter(reference=colliding_ref).count(), 1)
+
+    def test_duplicate_endpoint_clones_items_resets_lifecycle_and_logs_events(self) -> None:
+        """POST /api/proposals/<uuid>/duplicate/ clones items/milestones into a fresh DRAFT."""
+        source = Proposal.objects.create(
+            reference="CL-2026-501",
+            title="Enterprise AI Copilot Rollout",
+            client_name="Elena Rostova",
+            client_company="Vanguard Systems",
+            client_email="elena@vanguard.example",
+            currency=Proposal.Currency.EUR,
+            status=Proposal.Status.DEPOSIT_PAID,
+            executive_summary="Full enterprise rollout summary.",
+            deliverables=["Architecture blueprint", "RAG copilot"],
+            tax_rate=Decimal("20.00"),
+            deposit_percent=30,
+            validity_days=21,
+            source_notes="Confidential internal call notes.",
+            signed_by_name="Elena Rostova",
+            signature_image="data:image/png;base64,iVBORw0KGgo=",
+            signature_hash="a" * 64,
+            view_count=14,
+            version=4,
+        )
+        LineItem.objects.create(
+            proposal=source,
+            title="Discovery & Spec",
+            description="Architecture workshop",
+            quantity=Decimal("2.00"),
+            unit_price=Decimal("1500.00"),
+        )
+        LineItem.objects.create(
+            proposal=source,
+            title="AI Implementation",
+            description="Model routing & guardrails",
+            quantity=Decimal("1.00"),
+            unit_price=Decimal("7000.00"),
+        )
+        Milestone.objects.create(proposal=source, title="Deposit", due_offset="Upon signature", percentage=30)
+        Milestone.objects.create(proposal=source, title="Beta", due_offset="Week 2", percentage=40)
+        Milestone.objects.create(proposal=source, title="Go-live", due_offset="Week 4", percentage=30)
+
+        res = self.client.post(f"/api/proposals/{source.id}/duplicate/", data="{}", content_type="application/json")
+        self.assertEqual(res.status_code, 201)
+        payload = res.json()
+
+        self.assertNotEqual(payload["id"], str(source.id))
+        self.assertNotEqual(payload["reference"], source.reference)
+        self.assertEqual(payload["title"], "Enterprise AI Copilot Rollout (Copy)")
+        self.assertEqual(payload["status"], Proposal.Status.DRAFT)
+        self.assertEqual(payload["version"], 1)
+        self.assertEqual(payload["view_count"], 0)
+        self.assertIsNone(payload["sent_at"])
+        self.assertIsNone(payload["signed_at"])
+        self.assertEqual(payload["signed_by_name"], "")
+        self.assertEqual(payload["signature_image"], "")
+        self.assertEqual(payload["signature_hash"], "")
+        self.assertIsNone(payload["deposit_paid_at"])
+        self.assertEqual(payload["subtotal"], 10000.0)
+        self.assertEqual(payload["tax"], 2000.0)
+        self.assertEqual(payload["total"], 12000.0)
+        self.assertEqual(payload["deposit_amount"], 3600.0)
+        self.assertEqual(len(payload["line_items"]), 2)
+        self.assertEqual(len(payload["milestones"]), 3)
+        self.assertEqual(payload["deliverables"], ["Architecture blueprint", "RAG copilot"])
+
+        # Source remains untouched in DEPOSIT_PAID with its original signature & totals.
+        source.refresh_from_db()
+        self.assertEqual(source.status, Proposal.Status.DEPOSIT_PAID)
+        self.assertEqual(source.version, 4)
+        self.assertEqual(source.signature_hash, "a" * 64)
+
+        source_events = list(source.events.values_list("event_type", "payload"))
+        self.assertEqual(len(source_events), 1)
+        self.assertEqual(source_events[0][0], ProposalEvent.EventType.DUPLICATED)
+        self.assertEqual(source_events[0][1]["duplicated_to_id"], payload["id"])
+
+        dup_events = list(ProposalEvent.objects.filter(proposal_id=payload["id"]).values_list("event_type", "payload"))
+        self.assertEqual(len(dup_events), 1)
+        self.assertEqual(dup_events[0][0], ProposalEvent.EventType.CREATED)
+        self.assertEqual(dup_events[0][1]["duplicated_from_id"], str(source.id))
+
+        # 404 on unknown UUID and 405 on GET
+        missing_res = self.client.post(f"/api/proposals/{uuid.uuid4()}/duplicate/", data="{}", content_type="application/json")
+        self.assertEqual(missing_res.status_code, 404)
+        self.assertEqual(missing_res.json()["code"], "proposal_not_found")
+
+        get_res = self.client.get(f"/api/proposals/{source.id}/duplicate/")
+        self.assertEqual(get_res.status_code, 405)
+
+        # Direct service call also truncates overly long titles safely within 255 chars
+        long_source = Proposal.objects.create(
+            reference="CL-2026-599",
+            title="X" * 255,
+            client_name="Long Title Client",
+        )
+        long_dup = duplicate_proposal(long_source.id)
+        self.assertEqual(len(long_dup.title), 255)
+        self.assertTrue(long_dup.title.endswith(" (Copy)"))

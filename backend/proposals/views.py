@@ -14,6 +14,7 @@ from proposals.exceptions import (
 from proposals.models import Proposal
 from proposals.services import (
     delete_proposal,
+    duplicate_proposal,
     generate_proposal,
     get_proposal,
     list_proposals,
@@ -104,6 +105,9 @@ def api_schema(request: HttpRequest) -> JsonResponse:
                     "get": {"summary": "Retrieve proposal details"},
                     "delete": {"summary": "Delete a proposal and its line items"},
                 },
+                "/api/proposals/{id}/duplicate/": {
+                    "post": {"summary": "Duplicate a proposal into a fresh DRAFT"}
+                },
                 "/api/proposals/{id}/send/": {"post": {"summary": "Mark proposal as SENT"}},
                 "/api/proposals/{id}/sign/": {
                     "post": {"summary": "Record binding client e-signature (SIGNED)"}
@@ -179,6 +183,14 @@ def proposal_detail(request: HttpRequest, pk) -> JsonResponse:
 
     proposal = get_proposal(pk)
     return JsonResponse(proposal.to_dict())
+
+
+@csrf_exempt
+@require_POST
+@api_error_handler
+def proposal_duplicate(request: HttpRequest, pk) -> JsonResponse:
+    duplicated = duplicate_proposal(pk, client_ip=_extract_client_ip(request))
+    return JsonResponse(duplicated.to_dict(), status=201)
 
 
 @csrf_exempt

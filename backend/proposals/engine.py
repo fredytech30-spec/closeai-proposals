@@ -3,6 +3,7 @@ from decimal import Decimal, ROUND_HALF_UP
 import json
 import os
 import re
+import secrets
 import urllib.error
 import urllib.request
 
@@ -23,16 +24,36 @@ CURRENCY_TAX_DEFAULTS = {
 }
 
 
-def generate_reference() -> str:
+def generate_reference(*, attempt: int = 0, max_attempts: int = 8) -> str:
+    """Generate a unique proposal reference (`CL-YYYY-NNN` or `CL-YYYY-NNN-XXXX` on contention)."""
     year = timezone.now().year
     prefix = f"CL-{year}-"
-    existing = Proposal.objects.filter(reference__startswith=prefix).values_list("reference", flat=True)
+    seq_pattern = re.compile(rf"^{re.escape(prefix)}(\d+)(?:-[A-Z0-9]+)?$")
+
+    existing = set(
+        Proposal.objects.filter(reference__startswith=prefix).values_list("reference", flat=True)
+    )
     max_seq = 0
     for ref in existing:
-        parts = ref.rsplit("-", 1)
-        if len(parts) == 2 and parts[1].isdigit():
-            max_seq = max(max_seq, int(parts[1]))
-    return f"{prefix}{max_seq + 1:03d}"
+        match = seq_pattern.match(ref)
+        if match:
+            max_seq = max(max_seq, int(match.group(1)))
+
+    base_seq = max_seq + 1
+    if attempt == 0:
+        candidate = f"{prefix}{base_seq:03d}"
+        if candidate not in existing and len(candidate) <= 32:
+            return candidate
+
+    for offset in range(max(1, max_attempts)):
+        seq = base_seq + offset
+        suffix = secrets.token_hex(2).upper()
+        candidate = f"{prefix}{seq:03d}-{suffix}"[:32]
+        if candidate not in existing:
+            return candidate
+
+    # Final fallback within max_length=32
+    return f"{prefix}{secrets.token_hex(5).upper()}"[:32]
 
 
 def _extract_budget(notes: str, currency: str) -> Decimal:

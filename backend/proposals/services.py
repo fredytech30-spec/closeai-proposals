@@ -7,7 +7,7 @@ import logging
 import re
 from typing import Any
 
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.db.models import prefetch_related_objects
 from django.utils import timezone
 
@@ -218,6 +218,75 @@ def delete_proposal(pk, *, actor: str = "studio") -> str:
     return proposal_id
 
 
+MAX_REFERENCE_RETRY_ATTEMPTS = 5
+
+
+def _create_proposal_with_unique_reference(**fields: Any) -> Proposal:
+    """Create a Proposal inside a savepoint retry loop to prevent reference unique collisions."""
+    last_exc: IntegrityError | None = None
+    for attempt in range(MAX_REFERENCE_RETRY_ATTEMPTS):
+        candidate_ref = generate_reference(attempt=attempt)
+        try:
+            with transaction.atomic():
+                return Proposal.objects.create(reference=candidate_ref, **fields)
+        except IntegrityError as exc:
+            last_exc = exc
+            if "reference" not in str(exc).lower() and not Proposal.objects.filter(
+                reference=candidate_ref
+            ).exists():
+                raise
+    assert last_exc is not None
+    raise last_exc
+
+
+def _clone_children_and_record_created(
+    proposal: Proposal,
+    *,
+    line_items_data: list[dict[str, Any]],
+    milestones_data: list[dict[str, Any]],
+    actor: str,
+    ip_address: str | None,
+    event_payload: dict[str, Any],
+) -> None:
+    line_items = [
+        LineItem(
+            proposal=proposal,
+            title=str(item.get("title", "Consulting Service"))[:255],
+            description=str(item.get("description", "")),
+            quantity=_to_decimal(item.get("quantity"), Decimal("1.00"), "quantity"),
+            unit_price=_to_decimal(item.get("unit_price"), Decimal("0.00"), "unit_price"),
+        )
+        for item in line_items_data
+    ]
+    if line_items:
+        LineItem.objects.bulk_create(line_items)
+
+    milestones = [
+        Milestone(
+            proposal=proposal,
+            title=str(ms.get("title", "Project Milestone"))[:255],
+            due_offset=str(ms.get("due_offset", ""))[:120],
+            percentage=_to_int(ms.get("percentage", 30), 30, "percentage"),
+        )
+        for ms in milestones_data
+    ]
+    if milestones:
+        Milestone.objects.bulk_create(milestones)
+
+    record_proposal_event(
+        proposal,
+        ProposalEvent.EventType.CREATED,
+        actor=actor,
+        ip_address=ip_address,
+        payload={
+            "reference": proposal.reference,
+            "line_items_count": len(line_items),
+            "milestones_count": len(milestones),
+            **event_payload,
+        },
+    )
+
+
 def generate_proposal(
     *,
     notes: str,
@@ -302,8 +371,7 @@ def generate_proposal(
     engine_name = str(generated.get("engine", "deterministic"))
 
     with transaction.atomic():
-        proposal = Proposal.objects.create(
-            reference=generate_reference(),
+        proposal = _create_proposal_with_unique_reference(
             title=str(generated["title"])[:255],
             client_name=clean_client[:255],
             client_company=(client_company or "").strip()[:255],
@@ -318,42 +386,15 @@ def generate_proposal(
             source_notes=clean_notes,
         )
 
-        line_items = [
-            LineItem(
-                proposal=proposal,
-                title=str(item.get("title", "Consulting Service"))[:255],
-                description=str(item.get("description", "")),
-                quantity=_to_decimal(item.get("quantity"), Decimal("1.00"), "quantity"),
-                unit_price=_to_decimal(item.get("unit_price"), Decimal("0.00"), "unit_price"),
-            )
-            for item in generated.get("line_items", [])
-        ]
-        if line_items:
-            LineItem.objects.bulk_create(line_items)
-
-        milestones = [
-            Milestone(
-                proposal=proposal,
-                title=str(ms.get("title", "Project Milestone"))[:255],
-                due_offset=str(ms.get("due_offset", ""))[:120],
-                percentage=_to_int(ms.get("percentage", 30), 30, "percentage"),
-            )
-            for ms in generated.get("milestones", [])
-        ]
-        if milestones:
-            Milestone.objects.bulk_create(milestones)
-
-        record_proposal_event(
+        _clone_children_and_record_created(
             proposal,
-            ProposalEvent.EventType.CREATED,
+            line_items_data=list(generated.get("line_items", [])),
+            milestones_data=list(generated.get("milestones", [])),
             actor=actor,
             ip_address=client_ip,
-            payload={
-                "reference": proposal.reference,
+            event_payload={
                 "engine": engine_name,
                 "currency": normalized_currency,
-                "line_items_count": len(line_items),
-                "milestones_count": len(milestones),
             },
         )
 
@@ -365,6 +406,89 @@ def generate_proposal(
         engine_name,
     )
     return hydrated, engine_name
+
+
+def duplicate_proposal(
+    pk,
+    *,
+    actor: str = "studio",
+    client_ip: str | None = None,
+) -> Proposal:
+    """Duplicate an existing proposal into a fresh DRAFT with cloned items/milestones and reset lifecycle."""
+    with transaction.atomic():
+        source = _get_locked_proposal_or_raise(pk)
+        prefetch_related_objects([source], "line_items", "milestones")
+
+        copy_suffix = " (Copy)"
+        base_title = source.title.strip() or source.reference
+        duplicate_title = f"{base_title[: 255 - len(copy_suffix)]}{copy_suffix}"
+
+        duplicated = _create_proposal_with_unique_reference(
+            title=duplicate_title,
+            client_name=source.client_name,
+            client_company=source.client_company,
+            client_email=source.client_email,
+            currency=source.currency,
+            status=Proposal.Status.DRAFT,
+            executive_summary=source.executive_summary,
+            deliverables=list(source.deliverables or []),
+            tax_rate=source.tax_rate,
+            deposit_percent=source.deposit_percent,
+            validity_days=source.validity_days,
+            source_notes=source.source_notes,
+        )
+
+        line_items_data = [
+            {
+                "title": item.title,
+                "description": item.description,
+                "quantity": item.quantity,
+                "unit_price": item.unit_price,
+            }
+            for item in source.line_items.all()
+        ]
+        milestones_data = [
+            {
+                "title": ms.title,
+                "due_offset": ms.due_offset,
+                "percentage": ms.percentage,
+            }
+            for ms in source.milestones.all()
+        ]
+
+        _clone_children_and_record_created(
+            duplicated,
+            line_items_data=line_items_data,
+            milestones_data=milestones_data,
+            actor=actor,
+            ip_address=client_ip,
+            event_payload={
+                "currency": duplicated.currency,
+                "duplicated_from_id": str(source.id),
+                "duplicated_from_reference": source.reference,
+            },
+        )
+
+        record_proposal_event(
+            source,
+            ProposalEvent.EventType.DUPLICATED,
+            actor=actor,
+            ip_address=client_ip,
+            payload={
+                "duplicated_to_id": str(duplicated.id),
+                "duplicated_to_reference": duplicated.reference,
+            },
+        )
+
+    hydrated = get_proposal(duplicated.pk)
+    logger.info(
+        "proposal_duplicated source_id=%s source_ref=%s new_id=%s new_ref=%s",
+        source.id,
+        source.reference,
+        hydrated.id,
+        hydrated.reference,
+    )
+    return hydrated
 
 
 def send_proposal(

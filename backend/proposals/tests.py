@@ -690,3 +690,224 @@ class SettingsHardeningTests(TestCase):
         self.assertEqual(mod.ALLOWED_HOSTS, ["localhost", "127.0.0.1"])
         self.assertFalse(mod.CORS_ALLOW_ALL_ORIGINS)
         self.assertEqual(mod.LOG_LEVEL, "INFO")
+
+
+class ProposalServicesAndAuditTests(TestCase):
+    def test_explicit_fsm_transitions_and_disallowed_paths(self) -> None:
+        """Explicit FSM permits valid lifecycle jumps and blocks invalid ones with 409 Conflict."""
+        from proposals.services import ALLOWED_TRANSITIONS, assert_transition, can_transition
+
+        self.assertIn(Proposal.Status.SENT, ALLOWED_TRANSITIONS[Proposal.Status.DRAFT])
+        self.assertIn(Proposal.Status.SIGNED, ALLOWED_TRANSITIONS[Proposal.Status.DRAFT])
+        self.assertTrue(can_transition(Proposal.Status.DRAFT, Proposal.Status.SENT))
+        self.assertTrue(can_transition(Proposal.Status.SENT, Proposal.Status.SENT))
+        self.assertTrue(can_transition(Proposal.Status.SENT, Proposal.Status.SIGNED))
+        self.assertTrue(can_transition(Proposal.Status.SIGNED, Proposal.Status.DEPOSIT_PAID))
+
+        self.assertFalse(can_transition(Proposal.Status.DRAFT, Proposal.Status.DEPOSIT_PAID))
+        self.assertFalse(can_transition(Proposal.Status.SIGNED, Proposal.Status.SENT))
+        self.assertFalse(can_transition(Proposal.Status.DEPOSIT_PAID, Proposal.Status.SIGNED))
+
+        signed_proposal = Proposal.objects.create(
+            reference="CL-2026-970",
+            title="FSM Check",
+            client_name="Diane Kouam",
+            status=Proposal.Status.SIGNED,
+        )
+        with self.assertRaises(InvalidStateTransitionError) as ctx:
+            assert_transition(signed_proposal, Proposal.Status.SENT)
+        self.assertEqual(ctx.exception.status_code, 409)
+        self.assertEqual(ctx.exception.details["current_status"], Proposal.Status.SIGNED)
+        self.assertEqual(ctx.exception.details["target_status"], Proposal.Status.SENT)
+
+    def test_signature_hash_is_deterministic_tamper_evident_and_persisted_on_sign(self) -> None:
+        """Signing computes SHA-256 hash, validates signature_image, stores client IP, and increments version."""
+        from proposals.services import compute_signature_hash
+
+        digest_a = compute_signature_hash(
+            proposal_id="11111111-1111-1111-1111-111111111111",
+            reference="CL-2026-971",
+            total=Decimal("12000.00"),
+            currency="EUR",
+            signer_name="Amine Haddad",
+            signed_at_iso="2026-12-28T16:00:00+00:00",
+            signed_ip="203.0.113.9",
+            signature_image="data:image/png;base64,iVBORw0KGgo=",
+        )
+        digest_b = compute_signature_hash(
+            proposal_id="11111111-1111-1111-1111-111111111111",
+            reference="CL-2026-971",
+            total=Decimal("12000.00"),
+            currency="EUR",
+            signer_name="Amine Haddad",
+            signed_at_iso="2026-12-28T16:00:00+00:00",
+            signed_ip="203.0.113.9",
+            signature_image="data:image/png;base64,iVBORw0KGgo=",
+        )
+        digest_tampered = compute_signature_hash(
+            proposal_id="11111111-1111-1111-1111-111111111111",
+            reference="CL-2026-971",
+            total=Decimal("12001.00"),
+            currency="EUR",
+            signer_name="Amine Haddad",
+            signed_at_iso="2026-12-28T16:00:00+00:00",
+            signed_ip="203.0.113.9",
+            signature_image="data:image/png;base64,iVBORw0KGgo=",
+        )
+        self.assertEqual(digest_a, digest_b)
+        self.assertRegex(digest_a, r"^[0-9a-f]{64}$")
+        self.assertNotEqual(digest_a, digest_tampered)
+
+        proposal = Proposal.objects.create(
+            reference="CL-2026-971",
+            title="Signed Contract",
+            client_name="Amine Haddad",
+            currency=Proposal.Currency.EUR,
+            tax_rate=Decimal("20.00"),
+            status=Proposal.Status.SENT,
+        )
+        LineItem.objects.create(
+            proposal=proposal,
+            title="Architecture",
+            quantity=Decimal("1.00"),
+            unit_price=Decimal("5000.00"),
+        )
+
+        # Reject non-image data URI payload
+        bad_res = self.client.post(
+            f"/api/proposals/{proposal.id}/sign/",
+            data=json.dumps(
+                {
+                    "signerName": "Amine Haddad",
+                    "signatureImage": "data:text/html;base64,PHNjcmlwdD4=",
+                }
+            ),
+            content_type="application/json",
+        )
+        self.assertEqual(bad_res.status_code, 400)
+        self.assertEqual(bad_res.json()["code"], "validation_error")
+
+        # Valid sign request with X-Forwarded-For and PNG data URI
+        sig_uri = "data:image/png;base64,iVBORw0KGgo="
+        ok_res = self.client.post(
+            f"/api/proposals/{proposal.id}/sign/",
+            data=json.dumps({"signerName": "Amine Haddad", "signatureImage": sig_uri}),
+            content_type="application/json",
+            HTTP_X_FORWARDED_FOR="198.51.100.77, 10.0.0.1",
+        )
+        self.assertEqual(ok_res.status_code, 200)
+        data = ok_res.json()
+        self.assertEqual(data["status"], Proposal.Status.SIGNED)
+        self.assertEqual(data["signed_ip"], "198.51.100.77")
+        self.assertEqual(data["signature_image"], sig_uri)
+        self.assertRegex(data["signature_hash"], r"^[0-9a-f]{64}$")
+        self.assertEqual(data["version"], 2)
+
+        expected_hash = compute_signature_hash(
+            proposal_id=str(proposal.id),
+            reference=proposal.reference,
+            total=Decimal("6000.00"),
+            currency="EUR",
+            signer_name="Amine Haddad",
+            signed_at_iso=data["signed_at"],
+            signed_ip="198.51.100.77",
+            signature_image=sig_uri,
+        )
+        self.assertEqual(data["signature_hash"], expected_hash)
+
+    def test_lifecycle_records_immutable_proposal_events_and_rolls_back_atomically(self) -> None:
+        """Full lifecycle appends CREATED, SENT, SIGNED, DEPOSIT_PAID events and rolls back on failure."""
+        with mock.patch.dict(os.environ, {"GROQ_API_KEY": ""}, clear=False):
+            gen_res = self.client.post(
+                "/api/proposals/generate/",
+                data=json.dumps(
+                    {
+                        "notes": "Discovery call for SaaS billing portal, target budget 10,000 EUR.",
+                        "client_name": "Nora Chevalier",
+                        "client_company": "Novapay",
+                        "currency": "EUR",
+                    }
+                ),
+                content_type="application/json",
+                REMOTE_ADDR="192.0.2.15",
+            )
+        self.assertEqual(gen_res.status_code, 201)
+        proposal_id = gen_res.json()["id"]
+
+        # Send (DRAFT -> SENT) and idempotent re-send
+        send_res_1 = self.client.post(f"/api/proposals/{proposal_id}/send/", data="{}", content_type="application/json")
+        self.assertEqual(send_res_1.status_code, 200)
+        self.assertIsNotNone(send_res_1.json()["sent_at"])
+        self.assertEqual(send_res_1.json()["version"], 2)
+
+        send_res_2 = self.client.post(f"/api/proposals/{proposal_id}/send/", data="{}", content_type="application/json")
+        self.assertEqual(send_res_2.status_code, 200)
+        self.assertEqual(send_res_2.json()["version"], 2)
+
+        # Atomic rollback check: if ProposalEvent creation fails during sign, status stays SENT
+        from proposals import services as proposal_services
+
+        with mock.patch.object(
+            proposal_services,
+            "record_proposal_event",
+            side_effect=RuntimeError("simulated audit failure"),
+        ):
+            with self.assertRaises(RuntimeError):
+                proposal_services.sign_proposal(
+                    proposal_id,
+                    signer_name="Nora Chevalier",
+                    client_ip="192.0.2.15",
+                )
+
+        proposal_after_rollback = Proposal.objects.get(pk=proposal_id)
+        self.assertEqual(proposal_after_rollback.status, Proposal.Status.SENT)
+        self.assertEqual(proposal_after_rollback.version, 2)
+        self.assertEqual(proposal_after_rollback.signature_hash, "")
+
+        # Verify select_for_update() is used inside service mutations
+        orig_select_for_update = Proposal.objects.select_for_update
+        lock_calls = 0
+
+        def _counting_lock(*args, **kwargs):
+            nonlocal lock_calls
+            lock_calls += 1
+            return orig_select_for_update(*args, **kwargs)
+
+        with mock.patch.object(Proposal.objects, "select_for_update", side_effect=_counting_lock):
+            sign_res = self.client.post(
+                f"/api/proposals/{proposal_id}/sign/",
+                data=json.dumps({"signerName": "Nora Chevalier"}),
+                content_type="application/json",
+            )
+            self.assertEqual(sign_res.status_code, 200)
+            pay_res = self.client.post(
+                f"/api/proposals/{proposal_id}/pay-deposit/",
+                data="{}",
+                content_type="application/json",
+            )
+            self.assertEqual(pay_res.status_code, 200)
+
+        self.assertEqual(lock_calls, 2)
+        self.assertEqual(pay_res.json()["version"], 4)
+
+        events = list(
+            ProposalEvent.objects.filter(proposal_id=proposal_id)
+            .order_by("created_at", "id")
+            .values_list("event_type", "actor", "payload")
+        )
+        event_types = [e[0] for e in events]
+        self.assertEqual(
+            event_types,
+            [
+                ProposalEvent.EventType.CREATED,
+                ProposalEvent.EventType.SENT,
+                ProposalEvent.EventType.SENT,
+                ProposalEvent.EventType.SIGNED,
+                ProposalEvent.EventType.DEPOSIT_PAID,
+            ],
+        )
+        self.assertFalse(events[1][2]["idempotent"])
+        self.assertTrue(events[2][2]["idempotent"])
+        self.assertEqual(events[3][1], "Nora Chevalier")
+        self.assertIn("signature_hash", events[3][2])
+        self.assertEqual(events[4][2]["deposit_percent"], 30)

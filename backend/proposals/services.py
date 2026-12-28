@@ -1,0 +1,550 @@
+from __future__ import annotations
+
+from decimal import Decimal, InvalidOperation
+import hashlib
+import json
+import logging
+import re
+from typing import Any
+
+from django.db import transaction
+from django.db.models import prefetch_related_objects
+from django.utils import timezone
+
+from proposals.engine import (
+    generate_proposal_payload,
+    generate_reference,
+    seed_sample_proposals,
+)
+from proposals.exceptions import (
+    InvalidStateTransitionError,
+    MissingFieldError,
+    ProposalNotFoundError,
+    ValidationError,
+)
+from proposals.models import LineItem, Milestone, Proposal, ProposalEvent
+
+logger = logging.getLogger("proposals")
+
+MAX_SIGNATURE_IMAGE_LENGTH = 512_000
+_ALLOWED_SIGNATURE_DATA_URI_RE = re.compile(
+    r"^data:image/(?:png|jpeg|jpg|webp|svg\+xml);base64,[A-Za-z0-9+/=]+$",
+    re.IGNORECASE,
+)
+
+# Explicit Finite State Machine transitions for Proposal.Status.
+ALLOWED_TRANSITIONS: dict[str, frozenset[str]] = {
+    Proposal.Status.DRAFT: frozenset({Proposal.Status.SENT, Proposal.Status.SIGNED}),
+    Proposal.Status.SENT: frozenset({Proposal.Status.SENT, Proposal.Status.SIGNED}),
+    Proposal.Status.SIGNED: frozenset({Proposal.Status.DEPOSIT_PAID}),
+    Proposal.Status.DEPOSIT_PAID: frozenset(),
+}
+
+
+def can_transition(current_status: str, target_status: str) -> bool:
+    """Return True when the FSM permits transitioning from `current_status` to `target_status`."""
+    return target_status in ALLOWED_TRANSITIONS.get(current_status, frozenset())
+
+
+def assert_transition(proposal: Proposal, target_status: str) -> None:
+    """Raise `InvalidStateTransitionError` (409) when `target_status` is invalid from current state."""
+    if can_transition(proposal.status, target_status):
+        return
+    allowed = sorted(ALLOWED_TRANSITIONS.get(proposal.status, frozenset()))
+    raise InvalidStateTransitionError(
+        f"Cannot transition proposal from '{proposal.status}' to '{target_status}'.",
+        details={
+            "current_status": proposal.status,
+            "target_status": target_status,
+            "allowed_statuses": allowed,
+        },
+    )
+
+
+def _to_decimal(value: Any, default: Decimal, field_name: str) -> Decimal:
+    if value is None or value == "":
+        return default
+    if isinstance(value, bool):
+        raise ValidationError(
+            f"Field '{field_name}' must be a decimal number.",
+            details={"field": field_name},
+        )
+    try:
+        parsed = Decimal(str(value))
+    except (InvalidOperation, ValueError) as exc:
+        raise ValidationError(
+            f"Field '{field_name}' must be a valid decimal number.",
+            details={"field": field_name},
+        ) from exc
+    if not parsed.is_finite():
+        raise ValidationError(
+            f"Field '{field_name}' must be a finite decimal number.",
+            details={"field": field_name},
+        )
+    return parsed
+
+
+def _to_int(value: Any, default: int, field_name: str) -> int:
+    if value is None or value == "":
+        return default
+    if isinstance(value, bool):
+        raise ValidationError(
+            f"Field '{field_name}' must be an integer.",
+            details={"field": field_name},
+        )
+    try:
+        return int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValidationError(
+            f"Field '{field_name}' must be a valid integer.",
+            details={"field": field_name},
+        ) from exc
+
+
+def validate_signature_image(signature_image: str | None) -> str:
+    """Validate optional base64 image data URI used on e-signature capture."""
+    if not signature_image:
+        return ""
+    cleaned = signature_image.strip()
+    if not cleaned:
+        return ""
+    if len(cleaned) > MAX_SIGNATURE_IMAGE_LENGTH:
+        raise ValidationError(
+            f"signature_image exceeds maximum length ({MAX_SIGNATURE_IMAGE_LENGTH} chars).",
+            details={"field": "signature_image"},
+        )
+    if not _ALLOWED_SIGNATURE_DATA_URI_RE.match(cleaned):
+        raise ValidationError(
+            "signature_image must be a valid base64 image data URI (png, jpeg, webp, or svg+xml).",
+            details={"field": "signature_image"},
+        )
+    return cleaned
+
+
+def compute_signature_hash(
+    *,
+    proposal_id: str,
+    reference: str,
+    total: Decimal | str,
+    currency: str,
+    signer_name: str,
+    signed_at_iso: str,
+    signed_ip: str | None = None,
+    signature_image: str = "",
+) -> str:
+    """Compute a deterministic SHA-256 tamper-evident digest for a binding proposal e-signature."""
+    image_digest = (
+        hashlib.sha256(signature_image.encode("utf-8")).hexdigest()
+        if signature_image
+        else ""
+    )
+    canonical_payload = {
+        "proposal_id": str(proposal_id),
+        "reference": reference,
+        "total": f"{Decimal(str(total)):.2f}",
+        "currency": currency,
+        "signer_name": signer_name,
+        "signed_at": signed_at_iso,
+        "signed_ip": signed_ip or "",
+        "signature_image_sha256": image_digest,
+    }
+    encoded = json.dumps(
+        canonical_payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def record_proposal_event(
+    proposal: Proposal,
+    event_type: str,
+    *,
+    actor: str = "system",
+    ip_address: str | None = None,
+    payload: dict[str, Any] | None = None,
+) -> ProposalEvent:
+    """Append an immutable audit event entry to `ProposalEvent`."""
+    return ProposalEvent.objects.create(
+        proposal=proposal,
+        event_type=event_type,
+        actor=(actor or "system")[:255],
+        ip_address=ip_address,
+        payload=payload or {},
+    )
+
+
+def _get_locked_proposal_or_raise(pk) -> Proposal:
+    proposal = Proposal.objects.select_for_update().filter(pk=pk).first()
+    if proposal is None:
+        raise ProposalNotFoundError(
+            f"Proposal '{pk}' was not found.",
+            details={"proposal_id": str(pk)},
+        )
+    return proposal
+
+
+def get_proposal(pk) -> Proposal:
+    """Fetch a single proposal with prefetched line items and milestones, or raise 404."""
+    proposal = (
+        Proposal.objects.prefetch_related("line_items", "milestones")
+        .filter(pk=pk)
+        .first()
+    )
+    if proposal is None:
+        raise ProposalNotFoundError(
+            f"Proposal '{pk}' was not found.",
+            details={"proposal_id": str(pk)},
+        )
+    return proposal
+
+
+def list_proposals(*, seed_if_empty: bool = True) -> list[Proposal]:
+    """Return all proposals ordered by newest first, seeding sample deals on empty DB."""
+    if seed_if_empty:
+        seed_sample_proposals()
+    return list(Proposal.objects.prefetch_related("line_items", "milestones").all())
+
+
+def delete_proposal(pk, *, actor: str = "studio") -> str:
+    """Delete a proposal atomically with row lock and return its UUID string."""
+    with transaction.atomic():
+        proposal = _get_locked_proposal_or_raise(pk)
+        proposal_id = str(proposal.id)
+        reference = proposal.reference
+        proposal.delete()
+    logger.info("proposal_deleted id=%s reference=%s actor=%s", proposal_id, reference, actor)
+    return proposal_id
+
+
+def generate_proposal(
+    *,
+    notes: str,
+    client_name: str,
+    client_company: str = "",
+    client_email: str = "",
+    currency: str = Proposal.Currency.EUR,
+    lang: str = "en",
+    tax_rate: Any = None,
+    deposit_percent: Any = None,
+    validity_days: Any = None,
+    actor: str = "studio",
+    client_ip: str | None = None,
+) -> tuple[Proposal, str]:
+    """Generate a priced proposal from call notes and persist items, milestones, and CREATED event."""
+    clean_notes = (notes or "").strip()
+    clean_client = (client_name or "").strip()
+    if not clean_notes:
+        raise MissingFieldError(
+            "Call notes are required to generate a proposal.",
+            details={"field": "notes"},
+        )
+    if not clean_client:
+        raise MissingFieldError(
+            "client_name is required.",
+            details={"field": "client_name"},
+        )
+
+    normalized_currency = (currency or Proposal.Currency.EUR).strip().upper()
+    if normalized_currency not in {
+        Proposal.Currency.EUR,
+        Proposal.Currency.USD,
+        Proposal.Currency.XAF,
+    }:
+        normalized_currency = Proposal.Currency.EUR
+
+    generated = generate_proposal_payload(
+        notes=clean_notes,
+        client_name=clean_client,
+        client_company=(client_company or "").strip(),
+        currency=normalized_currency,
+        lang=(lang or "en").strip() or "en",
+    )
+
+    resolved_tax_rate = _to_decimal(
+        tax_rate if tax_rate is not None else generated.get("tax_rate"),
+        Decimal("20.00"),
+        "tax_rate",
+    )
+    if resolved_tax_rate < Decimal("0.00") or resolved_tax_rate > Decimal("100.00"):
+        raise ValidationError(
+            "tax_rate must be between 0 and 100.",
+            details={"field": "tax_rate"},
+        )
+
+    resolved_deposit_percent = _to_int(
+        deposit_percent
+        if deposit_percent is not None
+        else generated.get("deposit_percent", 30),
+        30,
+        "deposit_percent",
+    )
+    if resolved_deposit_percent < 0 or resolved_deposit_percent > 100:
+        raise ValidationError(
+            "deposit_percent must be between 0 and 100.",
+            details={"field": "deposit_percent"},
+        )
+
+    resolved_validity_days = _to_int(
+        validity_days
+        if validity_days is not None
+        else generated.get("validity_days", 14),
+        14,
+        "validity_days",
+    )
+    if resolved_validity_days < 1 or resolved_validity_days > 365:
+        raise ValidationError(
+            "validity_days must be between 1 and 365.",
+            details={"field": "validity_days"},
+        )
+
+    engine_name = str(generated.get("engine", "deterministic"))
+
+    with transaction.atomic():
+        proposal = Proposal.objects.create(
+            reference=generate_reference(),
+            title=str(generated["title"])[:255],
+            client_name=clean_client[:255],
+            client_company=(client_company or "").strip()[:255],
+            client_email=(client_email or "").strip()[:254],
+            currency=normalized_currency,
+            status=Proposal.Status.DRAFT,
+            executive_summary=str(generated.get("executive_summary", "")),
+            deliverables=list(generated.get("deliverables", [])),
+            tax_rate=resolved_tax_rate,
+            deposit_percent=resolved_deposit_percent,
+            validity_days=resolved_validity_days,
+            source_notes=clean_notes,
+        )
+
+        line_items = [
+            LineItem(
+                proposal=proposal,
+                title=str(item.get("title", "Consulting Service"))[:255],
+                description=str(item.get("description", "")),
+                quantity=_to_decimal(item.get("quantity"), Decimal("1.00"), "quantity"),
+                unit_price=_to_decimal(item.get("unit_price"), Decimal("0.00"), "unit_price"),
+            )
+            for item in generated.get("line_items", [])
+        ]
+        if line_items:
+            LineItem.objects.bulk_create(line_items)
+
+        milestones = [
+            Milestone(
+                proposal=proposal,
+                title=str(ms.get("title", "Project Milestone"))[:255],
+                due_offset=str(ms.get("due_offset", ""))[:120],
+                percentage=_to_int(ms.get("percentage", 30), 30, "percentage"),
+            )
+            for ms in generated.get("milestones", [])
+        ]
+        if milestones:
+            Milestone.objects.bulk_create(milestones)
+
+        record_proposal_event(
+            proposal,
+            ProposalEvent.EventType.CREATED,
+            actor=actor,
+            ip_address=client_ip,
+            payload={
+                "reference": proposal.reference,
+                "engine": engine_name,
+                "currency": normalized_currency,
+                "line_items_count": len(line_items),
+                "milestones_count": len(milestones),
+            },
+        )
+
+    hydrated = get_proposal(proposal.pk)
+    logger.info(
+        "proposal_generated id=%s reference=%s engine=%s",
+        hydrated.id,
+        hydrated.reference,
+        engine_name,
+    )
+    return hydrated, engine_name
+
+
+def send_proposal(
+    pk,
+    *,
+    actor: str = "studio",
+    client_ip: str | None = None,
+) -> Proposal:
+    """Transition a DRAFT proposal to SENT (or idempotently re-log SENT) inside a locked transaction."""
+    with transaction.atomic():
+        proposal = _get_locked_proposal_or_raise(pk)
+        assert_transition(proposal, Proposal.Status.SENT)
+
+        previous_status = proposal.status
+        now = timezone.now()
+        if proposal.status == Proposal.Status.DRAFT:
+            proposal.status = Proposal.Status.SENT
+            proposal.sent_at = now
+            proposal.version += 1
+            proposal.save(update_fields=["status", "sent_at", "version", "updated_at"])
+
+        record_proposal_event(
+            proposal,
+            ProposalEvent.EventType.SENT,
+            actor=actor,
+            ip_address=client_ip,
+            payload={
+                "from_status": previous_status,
+                "to_status": proposal.status,
+                "idempotent": previous_status == Proposal.Status.SENT,
+                "version": proposal.version,
+            },
+        )
+        prefetch_related_objects([proposal], "line_items", "milestones")
+
+    logger.info(
+        "proposal_sent id=%s reference=%s from=%s to=%s",
+        proposal.id,
+        proposal.reference,
+        previous_status,
+        proposal.status,
+    )
+    return proposal
+
+
+def sign_proposal(
+    pk,
+    *,
+    signer_name: str,
+    signature_image: str = "",
+    client_ip: str | None = None,
+) -> Proposal:
+    """Record binding e-signature, compute SHA-256 signature hash, and log SIGNED event."""
+    clean_signer = (signer_name or "").strip()
+    if not clean_signer:
+        raise MissingFieldError(
+            "signerName is required to sign a proposal.",
+            details={"field": "signerName"},
+        )
+    if len(clean_signer) > 255:
+        raise ValidationError(
+            "signerName must not exceed 255 characters.",
+            details={"field": "signerName"},
+        )
+
+    validated_image = validate_signature_image(signature_image)
+
+    with transaction.atomic():
+        proposal = _get_locked_proposal_or_raise(pk)
+        assert_transition(proposal, Proposal.Status.SIGNED)
+        prefetch_related_objects([proposal], "line_items", "milestones")
+
+        previous_status = proposal.status
+        signed_at = timezone.now()
+        _, _, total, _ = proposal.compute_totals()
+        signature_hash = compute_signature_hash(
+            proposal_id=str(proposal.id),
+            reference=proposal.reference,
+            total=total,
+            currency=proposal.currency,
+            signer_name=clean_signer,
+            signed_at_iso=signed_at.isoformat(),
+            signed_ip=client_ip,
+            signature_image=validated_image,
+        )
+
+        proposal.status = Proposal.Status.SIGNED
+        proposal.signed_by_name = clean_signer
+        proposal.signed_at = signed_at
+        proposal.signed_ip = client_ip
+        proposal.signature_image = validated_image
+        proposal.signature_hash = signature_hash
+        proposal.version += 1
+        proposal.save(
+            update_fields=[
+                "status",
+                "signed_by_name",
+                "signed_at",
+                "signed_ip",
+                "signature_image",
+                "signature_hash",
+                "version",
+                "updated_at",
+            ]
+        )
+
+        record_proposal_event(
+            proposal,
+            ProposalEvent.EventType.SIGNED,
+            actor=clean_signer,
+            ip_address=client_ip,
+            payload={
+                "from_status": previous_status,
+                "to_status": Proposal.Status.SIGNED,
+                "signature_hash": signature_hash,
+                "has_signature_image": bool(validated_image),
+                "total": float(total),
+                "currency": proposal.currency,
+                "version": proposal.version,
+            },
+        )
+
+    logger.info(
+        "proposal_signed id=%s reference=%s signer=%s hash=%s",
+        proposal.id,
+        proposal.reference,
+        clean_signer,
+        signature_hash[:12],
+    )
+    return proposal
+
+
+def pay_proposal_deposit(
+    pk,
+    *,
+    actor: str = "client",
+    client_ip: str | None = None,
+) -> Proposal:
+    """Confirm deposit payment for a SIGNED proposal atomically and log DEPOSIT_PAID event."""
+    with transaction.atomic():
+        proposal = _get_locked_proposal_or_raise(pk)
+        assert_transition(proposal, Proposal.Status.DEPOSIT_PAID)
+        prefetch_related_objects([proposal], "line_items", "milestones")
+
+        previous_status = proposal.status
+        paid_at = timezone.now()
+        _, _, _, deposit_amount = proposal.compute_totals()
+
+        proposal.status = Proposal.Status.DEPOSIT_PAID
+        proposal.deposit_paid_at = paid_at
+        proposal.version += 1
+        proposal.save(
+            update_fields=[
+                "status",
+                "deposit_paid_at",
+                "version",
+                "updated_at",
+            ]
+        )
+
+        record_proposal_event(
+            proposal,
+            ProposalEvent.EventType.DEPOSIT_PAID,
+            actor=actor,
+            ip_address=client_ip,
+            payload={
+                "from_status": previous_status,
+                "to_status": Proposal.Status.DEPOSIT_PAID,
+                "deposit_percent": proposal.deposit_percent,
+                "deposit_amount": float(deposit_amount),
+                "currency": proposal.currency,
+                "version": proposal.version,
+            },
+        )
+
+    logger.info(
+        "proposal_deposit_paid id=%s reference=%s amount=%s currency=%s",
+        proposal.id,
+        proposal.reference,
+        deposit_amount,
+        proposal.currency,
+    )
+    return proposal

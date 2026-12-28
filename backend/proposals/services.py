@@ -1,12 +1,14 @@
 from __future__ import annotations
 
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import hashlib
 import json
 import logging
 import re
 from typing import Any
 
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.core.validators import validate_email
 from django.db import IntegrityError, transaction
 from django.db.models import prefetch_related_objects
 from django.utils import timezone
@@ -19,8 +21,10 @@ from proposals.engine import (
 from proposals.exceptions import (
     InvalidStateTransitionError,
     MissingFieldError,
+    ProposalLockedError,
     ProposalNotFoundError,
     ValidationError,
+    VersionConflictError,
 )
 from proposals.models import LineItem, Milestone, Proposal, ProposalEvent
 
@@ -672,3 +676,457 @@ def pay_proposal_deposit(
         proposal.currency,
     )
     return proposal
+
+
+LOCKED_PROPOSAL_STATUSES: frozenset[str] = frozenset(
+    {Proposal.Status.SIGNED, Proposal.Status.DEPOSIT_PAID}
+)
+_MAX_LINE_ITEM_QUANTITY = Decimal("99999999.99")
+_MAX_LINE_ITEM_UNIT_PRICE = Decimal("9999999999.99")
+
+
+def _to_strict_int(value: Any, field_name: str) -> int:
+    if isinstance(value, bool) or isinstance(value, float):
+        raise ValidationError(
+            f"Field '{field_name}' must be an integer.",
+            details={"field": field_name},
+        )
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        stripped = value.strip()
+        if re.fullmatch(r"[+-]?\d+", stripped):
+            return int(stripped)
+    raise ValidationError(
+        f"Field '{field_name}' must be a valid integer.",
+        details={"field": field_name},
+    )
+
+
+def _quantize_money(value: Decimal) -> Decimal:
+    return value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def _first_present(payload: dict[str, Any], *keys: str) -> tuple[bool, Any]:
+    for key in keys:
+        if key in payload:
+            return True, payload[key]
+    return False, None
+
+
+def _validate_non_empty_str(value: Any, field_name: str, *, max_length: int) -> str:
+    if not isinstance(value, str):
+        raise ValidationError(
+            f"Field '{field_name}' must be a string.",
+            details={"field": field_name},
+        )
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValidationError(
+            f"Field '{field_name}' must not be empty.",
+            details={"field": field_name},
+        )
+    if len(cleaned) > max_length:
+        raise ValidationError(
+            f"Field '{field_name}' must not exceed {max_length} characters.",
+            details={"field": field_name, "max_length": max_length},
+        )
+    return cleaned
+
+
+def _validate_optional_str(
+    value: Any,
+    field_name: str,
+    *,
+    max_length: int | None = None,
+) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValidationError(
+            f"Field '{field_name}' must be a string.",
+            details={"field": field_name},
+        )
+    cleaned = value.strip()
+    if max_length is not None and len(cleaned) > max_length:
+        raise ValidationError(
+            f"Field '{field_name}' must not exceed {max_length} characters.",
+            details={"field": field_name, "max_length": max_length},
+        )
+    return cleaned
+
+
+def _parse_patch_decimal(
+    value: Any,
+    field_name: str,
+    *,
+    min_value: Decimal,
+    max_value: Decimal,
+) -> Decimal:
+    if value is None or value == "":
+        raise ValidationError(
+            f"Field '{field_name}' must be a valid decimal number.",
+            details={"field": field_name},
+        )
+    parsed = _quantize_money(_to_decimal(value, min_value, field_name))
+    if parsed < min_value or parsed > max_value:
+        raise ValidationError(
+            f"Field '{field_name}' must be between {min_value} and {max_value}.",
+            details={"field": field_name},
+        )
+    return parsed
+
+
+def _parse_patch_line_items(raw_items: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_items, list):
+        raise ValidationError(
+            "Field 'line_items' must be a list of objects.",
+            details={"field": "line_items"},
+        )
+    parsed: list[dict[str, Any]] = []
+    for idx, entry in enumerate(raw_items):
+        if not isinstance(entry, dict):
+            raise ValidationError(
+                f"line_items[{idx}] must be an object.",
+                details={"field": f"line_items[{idx}]"},
+            )
+        title = _validate_non_empty_str(
+            entry.get("title"),
+            f"line_items[{idx}].title",
+            max_length=255,
+        )
+        description = _validate_optional_str(
+            entry.get("description", ""),
+            f"line_items[{idx}].description",
+        )
+        has_qty, raw_qty = _first_present(entry, "quantity", "days")
+        quantity = (
+            _parse_patch_decimal(
+                raw_qty,
+                f"line_items[{idx}].quantity",
+                min_value=Decimal("0.00"),
+                max_value=_MAX_LINE_ITEM_QUANTITY,
+            )
+            if has_qty
+            else Decimal("1.00")
+        )
+        has_price, raw_price = _first_present(entry, "unit_price", "unitPrice", "daily_rate", "dailyRate")
+        unit_price = (
+            _parse_patch_decimal(
+                raw_price,
+                f"line_items[{idx}].unit_price",
+                min_value=Decimal("0.00"),
+                max_value=_MAX_LINE_ITEM_UNIT_PRICE,
+            )
+            if has_price
+            else Decimal("0.00")
+        )
+        parsed.append(
+            {
+                "title": title,
+                "description": description,
+                "quantity": quantity,
+                "unit_price": unit_price,
+            }
+        )
+    return parsed
+
+
+def _parse_patch_milestones(raw_milestones: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_milestones, list) or not raw_milestones:
+        raise ValidationError(
+            "Field 'milestones' must be a non-empty list summing to 100%.",
+            details={"field": "milestones"},
+        )
+    parsed: list[dict[str, Any]] = []
+    total_percentage = 0
+    for idx, entry in enumerate(raw_milestones):
+        if not isinstance(entry, dict):
+            raise ValidationError(
+                f"milestones[{idx}] must be an object.",
+                details={"field": f"milestones[{idx}]"},
+            )
+        _, raw_title = _first_present(entry, "title", "label")
+        title = _validate_non_empty_str(
+            raw_title,
+            f"milestones[{idx}].title",
+            max_length=255,
+        )
+        _, raw_due = _first_present(entry, "due_offset", "dueOffset", "due_trigger")
+        due_offset = _validate_optional_str(
+            raw_due if raw_due is not None else "",
+            f"milestones[{idx}].due_offset",
+            max_length=120,
+        )
+        percentage = _to_strict_int(entry.get("percentage"), f"milestones[{idx}].percentage")
+        if percentage < 0 or percentage > 100:
+            raise ValidationError(
+                f"milestones[{idx}].percentage must be between 0 and 100.",
+                details={"field": f"milestones[{idx}].percentage"},
+            )
+        total_percentage += percentage
+        parsed.append(
+            {
+                "title": title,
+                "due_offset": due_offset,
+                "percentage": percentage,
+            }
+        )
+
+    if total_percentage != 100:
+        raise ValidationError(
+            f"Milestones percentages must sum to 100% (got {total_percentage}%).",
+            details={"field": "milestones", "total_percentage": total_percentage},
+        )
+    return parsed
+
+
+def _apply_patch_metadata(proposal: Proposal, payload: dict[str, Any]) -> list[str]:
+    """Validate and apply metadata field updates onto `proposal`, returning modified field names."""
+    update_fields: list[str] = []
+
+    if "title" in payload:
+        proposal.title = _validate_non_empty_str(payload["title"], "title", max_length=255)
+        update_fields.append("title")
+
+    has_client_name, raw_client_name = _first_present(payload, "client_name", "clientName")
+    if has_client_name:
+        proposal.client_name = _validate_non_empty_str(
+            raw_client_name, "client_name", max_length=255
+        )
+        update_fields.append("client_name")
+
+    has_company, raw_company = _first_present(payload, "client_company", "clientCompany")
+    if has_company:
+        proposal.client_company = _validate_optional_str(
+            raw_company, "client_company", max_length=255
+        )
+        update_fields.append("client_company")
+
+    has_email, raw_email = _first_present(payload, "client_email", "clientEmail")
+    if has_email:
+        email_str = _validate_optional_str(raw_email, "client_email", max_length=254)
+        if email_str:
+            try:
+                validate_email(email_str)
+            except DjangoValidationError as exc:
+                raise ValidationError(
+                    "Field 'client_email' must be a valid email address.",
+                    details={"field": "client_email"},
+                ) from exc
+        proposal.client_email = email_str
+        update_fields.append("client_email")
+
+    if "currency" in payload:
+        raw_currency = _validate_non_empty_str(payload["currency"], "currency", max_length=8).upper()
+        if raw_currency not in Proposal.Currency.values:
+            raise ValidationError(
+                f"Unsupported currency '{raw_currency}'. Allowed: {', '.join(Proposal.Currency.values)}.",
+                details={"field": "currency", "allowed": list(Proposal.Currency.values)},
+            )
+        proposal.currency = raw_currency
+        update_fields.append("currency")
+
+    has_summary, raw_summary = _first_present(payload, "executive_summary", "executiveSummary")
+    if has_summary:
+        proposal.executive_summary = _validate_optional_str(raw_summary, "executive_summary")
+        update_fields.append("executive_summary")
+
+    if "deliverables" in payload:
+        raw_deliverables = payload["deliverables"]
+        if not isinstance(raw_deliverables, list):
+            raise ValidationError(
+                "Field 'deliverables' must be a list of strings.",
+                details={"field": "deliverables"},
+            )
+        cleaned_deliverables: list[str] = []
+        for idx, item in enumerate(raw_deliverables):
+            if not isinstance(item, str):
+                raise ValidationError(
+                    f"deliverables[{idx}] must be a string.",
+                    details={"field": f"deliverables[{idx}]"},
+                )
+            stripped = item.strip()
+            if stripped:
+                cleaned_deliverables.append(stripped)
+        proposal.deliverables = cleaned_deliverables
+        update_fields.append("deliverables")
+
+    has_tax, raw_tax = _first_present(payload, "tax_rate", "taxRate")
+    if has_tax:
+        proposal.tax_rate = _parse_patch_decimal(
+            raw_tax,
+            "tax_rate",
+            min_value=Decimal("0.00"),
+            max_value=Decimal("100.00"),
+        )
+        update_fields.append("tax_rate")
+
+    has_deposit, raw_deposit = _first_present(
+        payload, "deposit_percent", "depositPercent", "deposit_percentage"
+    )
+    if has_deposit:
+        deposit_val = _to_strict_int(raw_deposit, "deposit_percent")
+        if deposit_val < 0 or deposit_val > 100:
+            raise ValidationError(
+                "deposit_percent must be between 0 and 100.",
+                details={"field": "deposit_percent"},
+            )
+        proposal.deposit_percent = deposit_val
+        update_fields.append("deposit_percent")
+
+    has_validity, raw_validity = _first_present(payload, "validity_days", "validityDays")
+    if has_validity:
+        validity_val = _to_strict_int(raw_validity, "validity_days")
+        if validity_val < 1 or validity_val > 365:
+            raise ValidationError(
+                "validity_days must be between 1 and 365.",
+                details={"field": "validity_days"},
+            )
+        proposal.validity_days = validity_val
+        update_fields.append("validity_days")
+
+    has_notes, raw_notes = _first_present(payload, "source_notes", "sourceNotes", "notes")
+    if has_notes:
+        proposal.source_notes = _validate_optional_str(raw_notes, "source_notes")
+        update_fields.append("source_notes")
+
+    return update_fields
+
+
+def update_proposal(
+    pk,
+    payload: dict[str, Any],
+    *,
+    expected_version: Any = None,
+    actor: str = "studio",
+    client_ip: str | None = None,
+) -> Proposal:
+    """Live-edit proposal metadata, line_items, and milestones with optimistic locking and post-signature guard."""
+    if not isinstance(payload, dict):
+        raise ValidationError("Update payload must be a JSON object.")
+    if "status" in payload:
+        raise ValidationError(
+            "Field 'status' cannot be modified via PATCH; use lifecycle endpoints.",
+            details={"field": "status"},
+        )
+
+    has_expected_in_payload, payload_expected = _first_present(
+        payload, "expected_version", "expectedVersion"
+    )
+    raw_expected_version = (
+        expected_version
+        if expected_version is not None
+        else (payload_expected if has_expected_in_payload else None)
+    )
+    parsed_expected_version: int | None = None
+    if raw_expected_version is not None:
+        parsed_expected_version = _to_strict_int(raw_expected_version, "expected_version")
+        if parsed_expected_version < 1:
+            raise ValidationError(
+                "expected_version must be at least 1.",
+                details={"field": "expected_version"},
+            )
+
+    has_line_items, raw_line_items = _first_present(payload, "line_items", "lineItems")
+    parsed_line_items = _parse_patch_line_items(raw_line_items) if has_line_items else None
+
+    has_milestones = "milestones" in payload
+    parsed_milestones = (
+        _parse_patch_milestones(payload["milestones"]) if has_milestones else None
+    )
+
+    with transaction.atomic():
+        proposal = _get_locked_proposal_or_raise(pk)
+        if proposal.status in LOCKED_PROPOSAL_STATUSES:
+            raise ProposalLockedError(
+                f"Proposal '{proposal.reference}' is '{proposal.status}' and locked against edits.",
+                details={"proposal_id": str(proposal.id), "status": proposal.status},
+            )
+
+        if parsed_expected_version is not None and parsed_expected_version != proposal.version:
+            raise VersionConflictError(
+                f"Version conflict: expected {parsed_expected_version}, current version is {proposal.version}.",
+                details={
+                    "expected_version": parsed_expected_version,
+                    "current_version": proposal.version,
+                },
+            )
+
+        changed_fields = _apply_patch_metadata(proposal, payload)
+
+        if parsed_line_items is not None:
+            proposal.line_items.all().delete()
+            if parsed_line_items:
+                LineItem.objects.bulk_create(
+                    [
+                        LineItem(
+                            proposal=proposal,
+                            title=item["title"],
+                            description=item["description"],
+                            quantity=item["quantity"],
+                            unit_price=item["unit_price"],
+                        )
+                        for item in parsed_line_items
+                    ]
+                )
+            changed_fields.append("line_items")
+
+        if parsed_milestones is not None:
+            proposal.milestones.all().delete()
+            Milestone.objects.bulk_create(
+                [
+                    Milestone(
+                        proposal=proposal,
+                        title=ms["title"],
+                        due_offset=ms["due_offset"],
+                        percentage=ms["percentage"],
+                    )
+                    for ms in parsed_milestones
+                ]
+            )
+            changed_fields.append("milestones")
+
+        if not changed_fields:
+            raise ValidationError(
+                "At least one updatable field must be provided for PATCH.",
+                details={"field": "payload"},
+            )
+
+        previous_version = proposal.version
+        proposal.version += 1
+        save_fields = sorted(
+            set(changed_fields) - {"line_items", "milestones"}
+        ) + ["version", "updated_at"]
+        proposal.save(update_fields=save_fields)
+
+        hydrated = get_proposal(proposal.pk)
+        subtotal, _, total, _ = hydrated.compute_totals()
+        event_payload: dict[str, Any] = {
+            "updated_fields": sorted(changed_fields),
+            "previous_version": previous_version,
+            "version": proposal.version,
+            "subtotal": float(subtotal),
+            "total": float(total),
+        }
+        if parsed_line_items is not None:
+            event_payload["line_items_count"] = len(parsed_line_items)
+        if parsed_milestones is not None:
+            event_payload["milestones_count"] = len(parsed_milestones)
+
+        record_proposal_event(
+            proposal,
+            ProposalEvent.EventType.UPDATED,
+            actor=actor,
+            ip_address=client_ip,
+            payload=event_payload,
+        )
+
+    logger.info(
+        "proposal_updated id=%s reference=%s version=%s fields=%s",
+        hydrated.id,
+        hydrated.reference,
+        hydrated.version,
+        ",".join(sorted(changed_fields)),
+    )
+    return hydrated

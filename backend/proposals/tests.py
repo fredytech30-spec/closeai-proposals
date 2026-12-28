@@ -1072,3 +1072,279 @@ class ReferenceGenerationAndDuplicateTests(TestCase):
         long_dup = duplicate_proposal(long_source.id)
         self.assertEqual(len(long_dup.title), 255)
         self.assertTrue(long_dup.title.endswith(" (Copy)"))
+
+
+class ProposalPatchLiveEditTests(TestCase):
+    def _patch_json(self, url: str, data: dict, **extra):
+        return self.client.patch(
+            url,
+            data=json.dumps(data),
+            content_type="application/json",
+            **extra,
+        )
+
+    def _create_editable_proposal(self, *, status: str = Proposal.Status.DRAFT) -> Proposal:
+        proposal = Proposal.objects.create(
+            reference="CL-2026-701",
+            title="Initial Scope",
+            client_name="Sophie Laurent",
+            client_company="Atelier Helix",
+            client_email="sophie@helix.example",
+            currency=Proposal.Currency.EUR,
+            status=status,
+            executive_summary="Initial summary",
+            deliverables=["Deliverable A"],
+            tax_rate=Decimal("20.00"),
+            deposit_percent=30,
+            validity_days=14,
+            source_notes="Initial private notes",
+        )
+        LineItem.objects.create(
+            proposal=proposal,
+            title="Discovery",
+            description="Initial workshop",
+            quantity=Decimal("1.00"),
+            unit_price=Decimal("2000.00"),
+        )
+        Milestone.objects.create(
+            proposal=proposal,
+            title="Deposit",
+            due_offset="Upon signature",
+            percentage=30,
+        )
+        Milestone.objects.create(
+            proposal=proposal,
+            title="Beta",
+            due_offset="Week 2",
+            percentage=40,
+        )
+        Milestone.objects.create(
+            proposal=proposal,
+            title="Launch",
+            due_offset="Week 4",
+            percentage=30,
+        )
+        return proposal
+
+    def test_patch_updates_metadata_line_items_milestones_and_logs_event(self) -> None:
+        """PATCH updates metadata, line_items, and 100%-sum milestones, bumps version, and logs UPDATED event."""
+        proposal = self._create_editable_proposal(status=Proposal.Status.DRAFT)
+
+        res = self._patch_json(
+            f"/api/proposals/{proposal.id}/",
+            {
+                "expected_version": 1,
+                "title": "Refined AI Platform Scope",
+                "client_name": "Sophie Laurent-Morel",
+                "client_company": "Helix Group",
+                "client_email": "s.laurent@helix.io",
+                "currency": "USD",
+                "executive_summary": "Updated executive summary.",
+                "notes": "Updated internal margin notes.",
+                "deliverables": ["Architecture Spec", "Core API", "  "],
+                "tax_rate": "10.00",
+                "deposit_percent": 40,
+                "validity_days": 30,
+                "line_items": [
+                    {
+                        "title": "Architecture Blueprint",
+                        "description": "System design",
+                        "quantity": "2",
+                        "unit_price": "1500.00",
+                    },
+                    {
+                        "title": "Engineering Sprint",
+                        "description": "Fullstack delivery",
+                        "days": 4,
+                        "daily_rate": 1250,
+                    },
+                ],
+                "milestones": [
+                    {"title": "Kickoff", "due_offset": "Upon signature", "percentage": 40},
+                    {"title": "Final Go-Live", "dueOffset": "Week 3", "percentage": 60},
+                ],
+            },
+            REMOTE_ADDR="198.51.100.55",
+        )
+
+        self.assertEqual(res.status_code, 200)
+        body = res.json()
+        self.assertEqual(body["version"], 2)
+        self.assertEqual(body["title"], "Refined AI Platform Scope")
+        self.assertEqual(body["client_name"], "Sophie Laurent-Morel")
+        self.assertEqual(body["client_company"], "Helix Group")
+        self.assertEqual(body["client_email"], "s.laurent@helix.io")
+        self.assertEqual(body["currency"], "USD")
+        self.assertEqual(body["executive_summary"], "Updated executive summary.")
+        self.assertEqual(body["source_notes"], "Updated internal margin notes.")
+        self.assertEqual(body["deliverables"], ["Architecture Spec", "Core API"])
+        self.assertEqual(body["tax_rate"], 10.0)
+        self.assertEqual(body["deposit_percent"], 40)
+        self.assertEqual(body["validity_days"], 30)
+
+        # Subtotal = 2*1500 + 4*1250 = 8000; tax 10% = 800; total = 8800; deposit 40% = 3520
+        self.assertEqual(body["subtotal"], 8000.0)
+        self.assertEqual(body["tax"], 800.0)
+        self.assertEqual(body["total"], 8800.0)
+        self.assertEqual(body["deposit_amount"], 3520.0)
+        self.assertEqual(len(body["line_items"]), 2)
+        self.assertEqual(len(body["milestones"]), 2)
+        self.assertEqual([m["percentage"] for m in body["milestones"]], [40, 60])
+        self.assertEqual([m["amount"] for m in body["milestones"]], [3520.0, 5280.0])
+
+        events = list(proposal.events.all())
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0].event_type, ProposalEvent.EventType.UPDATED)
+        self.assertEqual(events[0].ip_address, "198.51.100.55")
+        self.assertEqual(events[0].payload["version"], 2)
+        self.assertIn("line_items", events[0].payload["updated_fields"])
+        self.assertIn("milestones", events[0].payload["updated_fields"])
+
+    def test_patch_allows_partial_update_on_sent_proposal_and_preserves_other_fields(self) -> None:
+        """Partial PATCH on SENT proposal updates only targeted fields and preserves milestones."""
+        proposal = self._create_editable_proposal(status=Proposal.Status.SENT)
+
+        res = self._patch_json(
+            f"/api/proposals/{proposal.id}/",
+            {
+                "expectedVersion": 1,
+                "lineItems": [
+                    {"title": "Advisory Retainer", "quantity": 3, "unitPrice": 1000},
+                ],
+            },
+        )
+        self.assertEqual(res.status_code, 200)
+        body = res.json()
+        self.assertEqual(body["status"], Proposal.Status.SENT)
+        self.assertEqual(body["version"], 2)
+        self.assertEqual(body["title"], "Initial Scope")
+        self.assertEqual(body["subtotal"], 3000.0)
+        self.assertEqual(len(body["line_items"]), 1)
+        self.assertEqual(len(body["milestones"]), 3)
+
+    def test_patch_enforces_milestone_100_percent_and_field_validation(self) -> None:
+        """Milestones not summing to 100% and invalid field payloads return 400 without DB mutation."""
+        proposal = self._create_editable_proposal()
+
+        # Sum != 100
+        res_bad_sum = self._patch_json(
+            f"/api/proposals/{proposal.id}/",
+            {
+                "milestones": [
+                    {"title": "Deposit", "percentage": 30},
+                    {"title": "Final", "percentage": 50},
+                ]
+            },
+        )
+        self.assertEqual(res_bad_sum.status_code, 400)
+        self.assertEqual(res_bad_sum.json()["code"], "validation_error")
+        self.assertEqual(res_bad_sum.json()["details"]["total_percentage"], 80)
+
+        # Empty milestones list
+        res_empty_ms = self._patch_json(
+            f"/api/proposals/{proposal.id}/",
+            {"milestones": []},
+        )
+        self.assertEqual(res_empty_ms.status_code, 400)
+
+        # Fractional percentage
+        res_float_ms = self._patch_json(
+            f"/api/proposals/{proposal.id}/",
+            {
+                "milestones": [
+                    {"title": "A", "percentage": 33.5},
+                    {"title": "B", "percentage": 66.5},
+                ]
+            },
+        )
+        self.assertEqual(res_float_ms.status_code, 400)
+
+        # Invalid email, currency, negative line item, status override, invalid expected_version, empty payload
+        for bad_payload in (
+            {"client_email": "not-an-email"},
+            {"currency": "GBP"},
+            {"title": "   "},
+            {"line_items": [{"title": "Bad Item", "quantity": -1, "unit_price": 100}]},
+            {"tax_rate": "105.00"},
+            {"validity_days": 0},
+            {"status": Proposal.Status.SIGNED},
+            {"expected_version": 0},
+            {"expected_version": "abc"},
+            {},
+        ):
+            res_invalid = self._patch_json(f"/api/proposals/{proposal.id}/", bad_payload)
+            self.assertEqual(res_invalid.status_code, 400, msg=f"Expected 400 for {bad_payload}")
+
+        proposal.refresh_from_db()
+        self.assertEqual(proposal.version, 1)
+        self.assertEqual(proposal.milestones.count(), 3)
+        self.assertEqual(proposal.events.count(), 0)
+
+    def test_patch_enforces_optimistic_locking_and_post_signature_lock(self) -> None:
+        """Stale expected_version returns 409 version_conflict; SIGNED/DEPOSIT_PAID returns 409 proposal_locked."""
+        proposal = self._create_editable_proposal(status=Proposal.Status.DRAFT)
+
+        # Bump version from 1 -> 2
+        ok_res = self._patch_json(
+            f"/api/proposals/{proposal.id}/",
+            {"expected_version": 1, "title": "Version 2 Title"},
+        )
+        self.assertEqual(ok_res.status_code, 200)
+        self.assertEqual(ok_res.json()["version"], 2)
+
+        # Stale expected_version=1 must fail with 409 version_conflict
+        stale_res = self._patch_json(
+            f"/api/proposals/{proposal.id}/",
+            {"expected_version": 1, "title": "Stale Overwrite"},
+        )
+        self.assertEqual(stale_res.status_code, 409)
+        stale_body = stale_res.json()
+        self.assertEqual(stale_body["code"], "version_conflict")
+        self.assertEqual(stale_body["details"]["expected_version"], 1)
+        self.assertEqual(stale_body["details"]["current_version"], 2)
+
+        proposal.refresh_from_db()
+        self.assertEqual(proposal.title, "Version 2 Title")
+        self.assertEqual(proposal.version, 2)
+
+        # Sign proposal -> SIGNED must reject PATCH with 409 proposal_locked
+        sign_res = self.client.post(
+            f"/api/proposals/{proposal.id}/sign/",
+            data=json.dumps({"signerName": "Sophie Laurent"}),
+            content_type="application/json",
+        )
+        self.assertEqual(sign_res.status_code, 200)
+
+        locked_signed_res = self._patch_json(
+            f"/api/proposals/{proposal.id}/",
+            {"expected_version": 3, "title": "Post-sign Tamper"},
+        )
+        self.assertEqual(locked_signed_res.status_code, 409)
+        self.assertEqual(locked_signed_res.json()["code"], "proposal_locked")
+
+        # Pay deposit -> DEPOSIT_PAID must also reject PATCH with 409 proposal_locked
+        pay_res = self.client.post(
+            f"/api/proposals/{proposal.id}/pay-deposit/",
+            data="{}",
+            content_type="application/json",
+        )
+        self.assertEqual(pay_res.status_code, 200)
+
+        locked_paid_res = self._patch_json(
+            f"/api/proposals/{proposal.id}/",
+            {"title": "Post-deposit Tamper"},
+        )
+        self.assertEqual(locked_paid_res.status_code, 409)
+        self.assertEqual(locked_paid_res.json()["code"], "proposal_locked")
+
+        # Unknown UUID returns 404
+        missing_res = self._patch_json(
+            f"/api/proposals/{uuid.uuid4()}/",
+            {"title": "Missing"},
+        )
+        self.assertEqual(missing_res.status_code, 404)
+        self.assertEqual(missing_res.json()["code"], "proposal_not_found")
+
+        # OpenAPI schema includes PATCH operation
+        schema_res = self.client.get("/api/schema/")
+        self.assertIn("patch", schema_res.json()["paths"]["/api/proposals/{id}/"])

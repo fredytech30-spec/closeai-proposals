@@ -21,6 +21,7 @@ from proposals.services import (
     pay_proposal_deposit,
     send_proposal,
     sign_proposal,
+    update_proposal,
 )
 
 
@@ -103,6 +104,9 @@ def api_schema(request: HttpRequest) -> JsonResponse:
                 },
                 "/api/proposals/{id}/": {
                     "get": {"summary": "Retrieve proposal details"},
+                    "patch": {
+                        "summary": "Live-edit proposal metadata, line items, and milestones (100% guard + optimistic locking)"
+                    },
                     "delete": {"summary": "Delete a proposal and its line items"},
                 },
                 "/api/proposals/{id}/duplicate/": {
@@ -174,12 +178,21 @@ def proposal_generate(request: HttpRequest) -> JsonResponse:
 
 
 @csrf_exempt
-@require_http_methods(["GET", "DELETE"])
+@require_http_methods(["GET", "PATCH", "DELETE"])
 @api_error_handler
 def proposal_detail(request: HttpRequest, pk) -> JsonResponse:
     if request.method == "DELETE":
         proposal_id = delete_proposal(pk)
         return JsonResponse({"deleted": True, "id": proposal_id})
+
+    if request.method == "PATCH":
+        payload = _parse_json_body(request)
+        proposal = update_proposal(
+            pk,
+            payload,
+            client_ip=_extract_client_ip(request),
+        )
+        return JsonResponse(proposal.to_dict())
 
     proposal = get_proposal(pk)
     return JsonResponse(proposal.to_dict())

@@ -360,6 +360,23 @@ def list_proposals(
     )
 
 
+def list_proposals_for_export(
+    *,
+    status: str | None = None,
+    currency: str | None = None,
+    q: str | None = None,
+    seed_if_empty: bool = True,
+) -> list[Proposal]:
+    """Return filtered proposals with prefetched line_items for N+1-free CSV accounting export."""
+    queryset, _ = build_proposals_queryset(
+        status=status,
+        currency=currency,
+        q=q,
+        seed_if_empty=seed_if_empty,
+    )
+    return list(queryset.prefetch_related("line_items"))
+
+
 def get_proposal_analytics(
     *,
     status: str | None = None,

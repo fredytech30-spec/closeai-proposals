@@ -1,7 +1,7 @@
 import ipaddress
 import json
 
-from django.http import HttpRequest, JsonResponse
+from django.http import HttpRequest, HttpResponse, JsonResponse
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_http_methods, require_POST
@@ -11,6 +11,7 @@ from proposals.exceptions import (
     ValidationError,
     api_error_handler,
 )
+from proposals.exporters import build_proposals_csv_filename, export_proposals_csv
 from proposals.models import Proposal
 from proposals.services import (
     delete_proposal,
@@ -22,6 +23,7 @@ from proposals.services import (
     get_public_proposal,
     list_proposal_events,
     list_proposals,
+    list_proposals_for_export,
     normalize_proposal_filters,
     pay_proposal_deposit,
     pay_public_proposal_deposit,
@@ -113,6 +115,11 @@ def api_schema(request: HttpRequest) -> JsonResponse:
                 "/api/proposals/analytics/": {
                     "get": {
                         "summary": "Retrieve ORM-aggregated pipeline KPIs, weighted revenue forecast, and engagement analytics"
+                    }
+                },
+                "/api/proposals/export.csv": {
+                    "get": {
+                        "summary": "Export filtered proposals as an accounting-ready UTF-8 BOM CSV with formula-injection protection"
                     }
                 },
                 "/api/proposals/generate/": {
@@ -219,6 +226,40 @@ def proposal_analytics(request: HttpRequest) -> JsonResponse:
         seed_if_empty=True,
     )
     return JsonResponse(analytics)
+
+
+@csrf_exempt
+@require_GET
+@api_error_handler
+def proposal_export_csv(request: HttpRequest) -> HttpResponse:
+    raw_status = request.GET.get("status")
+    raw_currency = request.GET.get("currency")
+    raw_q = request.GET.get("q")
+    filters = normalize_proposal_filters(
+        status=raw_status,
+        currency=raw_currency,
+        q=raw_q,
+    )
+    proposals = list_proposals_for_export(
+        status=raw_status,
+        currency=raw_currency,
+        q=raw_q,
+        seed_if_empty=True,
+    )
+    csv_payload = export_proposals_csv(proposals, include_bom=True)
+    filename = build_proposals_csv_filename(
+        statuses=filters["statuses"],
+        currencies=filters["currencies"],
+    )
+    response = HttpResponse(
+        csv_payload.encode("utf-8"),
+        content_type="text/csv; charset=utf-8",
+    )
+    response["Content-Disposition"] = f'attachment; filename="{filename}"'
+    response["Cache-Control"] = "no-store"
+    response["X-Content-Type-Options"] = "nosniff"
+    response["X-Export-Count"] = str(len(proposals))
+    return response
 
 
 @csrf_exempt

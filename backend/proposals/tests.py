@@ -15,7 +15,7 @@ from django.core.exceptions import (
     ValidationError as DjangoValidationError,
 )
 from django.core.signing import TimestampSigner
-from django.db import IntegrityError, transaction
+from django.db import IntegrityError, OperationalError, transaction
 from django.http import Http404, HttpRequest, JsonResponse
 from django.test import RequestFactory, TestCase, override_settings
 
@@ -2550,3 +2550,64 @@ class OpenApiAndDocsTests(TestCase):
         escaped_html = build_swagger_ui_html(schema_url='"/api/schema/?x=<script>"')
         self.assertNotIn('href=""/api/schema/?x=<script>""', escaped_html)
         self.assertIn("&lt;script&gt;", escaped_html)
+
+
+class DevOpsAndHardeningTests(TestCase):
+    REPO_ROOT = Path(settings.BASE_DIR).parent
+
+    def test_health_check_verifies_database_and_reports_degraded_503_on_failure(self) -> None:
+        """GET /api/health/ verifies DB readiness (200 ok) and returns 503 degraded when DB is down."""
+        res = self.client.get("/api/health/")
+        self.assertEqual(res.status_code, 200)
+        body = res.json()
+        self.assertEqual(body["status"], "ok")
+        self.assertEqual(body["service"], "closeai-backend")
+        self.assertEqual(body["database"], "ok")
+        self.assertIn("timestamp", body)
+        self.assertEqual(res["X-Content-Type-Options"], "nosniff")
+        self.assertEqual(res["Cache-Control"], "no-store")
+        self.assertEqual(self.client.post("/api/health/").status_code, 405)
+
+        with mock.patch(
+            "proposals.views.connection.ensure_connection",
+            side_effect=OperationalError("database offline"),
+        ):
+            degraded = self.client.get("/api/health/")
+        self.assertEqual(degraded.status_code, 503)
+        degraded_body = degraded.json()
+        self.assertEqual(degraded_body["status"], "degraded")
+        self.assertEqual(degraded_body["database"], "unavailable")
+
+    def test_ci_workflow_covers_django_qa_angular_build_and_compose(self) -> None:
+        """CI workflow enforces least-privilege permissions, Django QA, Angular build, and Compose validation."""
+        ci_path = self.REPO_ROOT / ".github" / "workflows" / "ci.yml"
+        self.assertTrue(ci_path.is_file(), msg=f"Missing CI workflow at {ci_path}")
+        content = ci_path.read_text(encoding="utf-8")
+
+        for expected_snippet in (
+            "contents: read",
+            "branches: [main]",
+            "python manage.py check",
+            "python manage.py makemigrations --check --dry-run",
+            "python manage.py test -v 2",
+            "npx tsc --noEmit -p tsconfig.app.json",
+            "npx ng build --configuration production",
+            "docker compose -f docker-compose.yml config --quiet",
+        ):
+            self.assertIn(expected_snippet, content)
+
+    def test_docker_compose_defines_healthchecks_and_service_healthy_dependency(self) -> None:
+        """docker-compose.yml configures backend/frontend healthchecks and service_healthy dependency."""
+        compose_path = self.REPO_ROOT / "docker-compose.yml"
+        self.assertTrue(compose_path.is_file(), msg=f"Missing docker-compose.yml at {compose_path}")
+        content = compose_path.read_text(encoding="utf-8")
+
+        self.assertEqual(content.count("healthcheck:"), 2)
+        for expected_snippet in (
+            "http://127.0.0.1:8000/api/health/",
+            "http://127.0.0.1:4200/",
+            "condition: service_healthy",
+            "start_period:",
+            "retries:",
+        ):
+            self.assertIn(expected_snippet, content)

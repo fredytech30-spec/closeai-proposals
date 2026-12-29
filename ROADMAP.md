@@ -34,4 +34,4 @@
 - [ ] [Angular] Créer le pad de signature HTML5 Canvas `SignaturePadComponent` (Dessiner haute DPI OU Taper calligraphique PNG) — `frontend/src/app/features/portal/signature-pad.component.ts`
 - [ ] [Angular] Intégrer `SignaturePadComponent` et le certificat visuel (écran + PDF A4) dans `ProposalPortalComponent` — `frontend/src/app/components/proposal-portal.component.ts`
 - [ ] [Angular] Implémenter `KeyboardService` et `CommandPaletteComponent` (`⌘K`/`Ctrl+K`, `N`, `Esc`, `Space` sur lignes) — `frontend/src/app/core/services/keyboard.service.ts`, `frontend/src/app/shared/command-palette.component.ts`
-- [ ] [DevOps] Ajouter `.github/workflows/ci.yml` (Django `manage.py test` + Angular build) et `docker-compose.yml` healthchecks + `CHANGELOG.md` — `.github/workflows/ci.yml`, `docker-compose.yml`, `CHANGELOG.md`
+- [x] [DevOps] Ajouter `.github/workflows/ci.yml` (Django `manage.py test` + Angular build) et `docker-compose.yml` healthchecks + `CHANGELOG.md` — `.github/workflows/ci.yml`, `docker-compose.yml`, `CHANGELOG.md`

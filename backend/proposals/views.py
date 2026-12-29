@@ -1,6 +1,7 @@
 import ipaddress
 import json
 
+from django.db import OperationalError, connection
 from django.http import HttpRequest, HttpResponse, JsonResponse
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
@@ -116,12 +117,20 @@ def api_docs(request: HttpRequest) -> HttpResponse:
 @require_GET
 @api_error_handler
 def health_check(request: HttpRequest) -> JsonResponse:
+    db_ok = True
+    try:
+        connection.ensure_connection()
+    except OperationalError:
+        db_ok = False
+
     return JsonResponse(
         {
-            "status": "ok",
+            "status": "ok" if db_ok else "degraded",
             "service": "closeai-backend",
+            "database": "ok" if db_ok else "unavailable",
             "timestamp": timezone.now().isoformat(),
-        }
+        },
+        status=200 if db_ok else 503,
     )
 
 

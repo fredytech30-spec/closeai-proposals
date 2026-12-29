@@ -176,6 +176,10 @@ def build_openapi_schema(*, server_url: str | None = None) -> dict[str, Any]:
                     "summary": "Service health check",
                     "responses": {
                         "200": _json_response("Service is healthy", "#/components/schemas/HealthResponse"),
+                        "503": _json_response(
+                            "Service is degraded (database unavailable)",
+                            "#/components/schemas/HealthResponse",
+                        ),
                     },
                 }
             },
@@ -473,10 +477,11 @@ def build_openapi_schema(*, server_url: str | None = None) -> dict[str, Any]:
                 },
                 "HealthResponse": {
                     "type": "object",
-                    "required": ["status", "service", "timestamp"],
+                    "required": ["status", "service", "database", "timestamp"],
                     "properties": {
-                        "status": {"type": "string", "example": "ok"},
+                        "status": {"type": "string", "enum": ["ok", "degraded"], "example": "ok"},
                         "service": {"type": "string", "example": "closeai-backend"},
+                        "database": {"type": "string", "enum": ["ok", "unavailable"], "example": "ok"},
                         "timestamp": {"type": "string", "format": "date-time"},
                     },
                 },

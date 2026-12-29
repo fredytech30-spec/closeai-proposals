@@ -17,11 +17,14 @@ from proposals.services import (
     duplicate_proposal,
     generate_proposal,
     get_proposal,
+    get_public_proposal,
     list_proposal_events,
     list_proposals,
     pay_proposal_deposit,
+    pay_public_proposal_deposit,
     send_proposal,
     sign_proposal,
+    sign_public_proposal,
     update_proposal,
 )
 
@@ -122,6 +125,21 @@ def api_schema(request: HttpRequest) -> JsonResponse:
                 },
                 "/api/proposals/{id}/pay-deposit/": {
                     "post": {"summary": "Confirm 30% deposit payment (DEPOSIT_PAID)"}
+                },
+                "/api/public/proposals/{token}/": {
+                    "get": {
+                        "summary": "Retrieve signed-token client portal view with atomic view_count tracking"
+                    }
+                },
+                "/api/public/proposals/{token}/sign/": {
+                    "post": {
+                        "summary": "Record binding client e-signature via signed public portal token"
+                    }
+                },
+                "/api/public/proposals/{token}/pay-deposit/": {
+                    "post": {
+                        "summary": "Confirm client deposit payment via signed public portal token"
+                    }
                 },
             },
         }
@@ -262,3 +280,43 @@ def proposal_sign(request: HttpRequest, pk) -> JsonResponse:
 def proposal_pay_deposit(request: HttpRequest, pk) -> JsonResponse:
     proposal = pay_proposal_deposit(pk, client_ip=_extract_client_ip(request))
     return JsonResponse(proposal.to_dict())
+
+
+@csrf_exempt
+@require_GET
+@api_error_handler
+def public_proposal_detail(request: HttpRequest, token: str) -> JsonResponse:
+    proposal = get_public_proposal(
+        token,
+        track_view=True,
+        client_ip=_extract_client_ip(request),
+    )
+    return JsonResponse(proposal.to_public_dict())
+
+
+@csrf_exempt
+@require_POST
+@api_error_handler
+def public_proposal_sign(request: HttpRequest, token: str) -> JsonResponse:
+    payload = _parse_json_body(request)
+    signer_name = _extract_str(payload, "signerName", "signer_name")
+    signature_image = _extract_optional_raw_str(payload, "signatureImage", "signature_image")
+    proposal = sign_public_proposal(
+        token,
+        signer_name=signer_name,
+        signature_image=signature_image,
+        client_ip=_extract_client_ip(request),
+    )
+    return JsonResponse(proposal.to_public_dict())
+
+
+@csrf_exempt
+@require_POST
+@api_error_handler
+def public_proposal_pay_deposit(request: HttpRequest, token: str) -> JsonResponse:
+    _parse_json_body(request)
+    proposal = pay_public_proposal_deposit(
+        token,
+        client_ip=_extract_client_ip(request),
+    )
+    return JsonResponse(proposal.to_public_dict())

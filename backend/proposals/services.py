@@ -10,7 +10,7 @@ from typing import Any
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.validators import validate_email
 from django.db import IntegrityError, transaction
-from django.db.models import Count, prefetch_related_objects
+from django.db.models import Count, F, prefetch_related_objects
 from django.utils import timezone
 
 from proposals.engine import (
@@ -27,6 +27,7 @@ from proposals.exceptions import (
     VersionConflictError,
 )
 from proposals.models import LineItem, Milestone, Proposal, ProposalEvent
+from proposals.tokens import verify_public_token
 
 logger = logging.getLogger("proposals")
 
@@ -1191,3 +1192,80 @@ def update_proposal(
         ",".join(sorted(changed_fields)),
     )
     return hydrated
+
+
+def get_public_proposal(
+    token: str,
+    *,
+    track_view: bool = True,
+    client_ip: str | None = None,
+) -> Proposal:
+    """Resolve a signed public portal token, atomically increment view_count, and log VIEWED."""
+    proposal_id = verify_public_token(token)
+
+    if not track_view:
+        return get_proposal(proposal_id)
+
+    with transaction.atomic():
+        now = timezone.now()
+        updated = Proposal.objects.filter(pk=proposal_id).update(
+            view_count=F("view_count") + 1,
+            last_viewed_at=now,
+        )
+        if updated == 0:
+            raise ProposalNotFoundError(
+                f"Proposal '{proposal_id}' was not found.",
+                details={"proposal_id": str(proposal_id)},
+            )
+
+        hydrated = get_proposal(proposal_id)
+        record_proposal_event(
+            hydrated,
+            ProposalEvent.EventType.VIEWED,
+            actor="client",
+            ip_address=client_ip,
+            payload={
+                "channel": "public_portal",
+                "view_count": hydrated.view_count,
+            },
+        )
+        hydrated._events_count = int(getattr(hydrated, "_events_count", 0) or 0) + 1
+
+    logger.info(
+        "proposal_public_viewed id=%s reference=%s view_count=%s",
+        hydrated.id,
+        hydrated.reference,
+        hydrated.view_count,
+    )
+    return hydrated
+
+
+def sign_public_proposal(
+    token: str,
+    *,
+    signer_name: str,
+    signature_image: str = "",
+    client_ip: str | None = None,
+) -> Proposal:
+    """Verify a signed public portal token and record the binding client e-signature."""
+    proposal_id = verify_public_token(token)
+    return sign_proposal(
+        proposal_id,
+        signer_name=signer_name,
+        signature_image=signature_image,
+        client_ip=client_ip,
+    )
+
+
+def pay_public_proposal_deposit(
+    token: str,
+    *,
+    client_ip: str | None = None,
+) -> Proposal:
+    """Verify a signed public portal token and confirm the client's deposit payment."""
+    proposal_id = verify_public_token(token)
+    return pay_proposal_deposit(
+        proposal_id,
+        actor="client",
+        client_ip=client_ip,
+    )

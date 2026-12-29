@@ -13,4 +13,11 @@ urlpatterns = [
     path("proposals/<uuid:pk>/send/", views.proposal_send, name="proposal-send"),
     path("proposals/<uuid:pk>/sign/", views.proposal_sign, name="proposal-sign"),
     path("proposals/<uuid:pk>/pay-deposit/", views.proposal_pay_deposit, name="proposal-pay-deposit"),
+    path("public/proposals/<str:token>/", views.public_proposal_detail, name="public-proposal-detail"),
+    path("public/proposals/<str:token>/sign/", views.public_proposal_sign, name="public-proposal-sign"),
+    path(
+        "public/proposals/<str:token>/pay-deposit/",
+        views.public_proposal_pay_deposit,
+        name="public-proposal-pay-deposit",
+    ),
 ]

@@ -1515,3 +1515,225 @@ class ProposalEventsAndSerializationTests(TestCase):
         # OpenAPI schema includes events endpoint
         schema_res = self.client.get("/api/schema/")
         self.assertIn("/api/proposals/{id}/events/", schema_res.json()["paths"])
+
+
+class PublicPortalEndpointsTests(TestCase):
+    def _create_sent_proposal(self) -> Proposal:
+        proposal = Proposal.objects.create(
+            reference="CL-2026-850",
+            title="Autonomous Support Copilot",
+            client_name="Lucas Meyer",
+            client_company="Nordic Logistics",
+            client_email="lucas@nordic.example",
+            currency=Proposal.Currency.EUR,
+            status=Proposal.Status.SENT,
+            executive_summary="Automated support triage & escalation.",
+            deliverables=["Knowledge base indexing", "Zendesk integration"],
+            tax_rate=Decimal("20.00"),
+            deposit_percent=30,
+            validity_days=14,
+            source_notes="PRIVATE INTERNAL MARGIN NOTE: 38% target margin.",
+        )
+        LineItem.objects.create(
+            proposal=proposal,
+            title="Core RAG Pipeline",
+            description="Vector indexing and guardrails",
+            quantity=Decimal("1.00"),
+            unit_price=Decimal("10000.00"),
+        )
+        Milestone.objects.create(
+            proposal=proposal,
+            title="Deposit",
+            due_offset="Upon signature",
+            percentage=30,
+        )
+        Milestone.objects.create(
+            proposal=proposal,
+            title="Staging",
+            due_offset="Week 2",
+            percentage=40,
+        )
+        Milestone.objects.create(
+            proposal=proposal,
+            title="Production",
+            due_offset="Week 4",
+            percentage=30,
+        )
+        return proposal
+
+    def test_public_get_tracks_atomic_view_count_logs_viewed_and_strips_private_fields(
+        self,
+    ) -> None:
+        """GET /api/public/proposals/<token>/ increments view_count atomically, logs VIEWED, and strips source_notes."""
+        proposal = self._create_sent_proposal()
+        token = make_public_token(proposal.id)
+
+        res1 = self.client.get(
+            f"/api/public/proposals/{token}/",
+            REMOTE_ADDR="198.51.100.42",
+        )
+        self.assertEqual(res1.status_code, 200)
+        body1 = res1.json()
+        self.assertEqual(body1["id"], str(proposal.id))
+        self.assertEqual(body1["view_count"], 1)
+        self.assertIsNotNone(body1["last_viewed_at"])
+        self.assertEqual(body1["total"], 12000.0)
+        self.assertEqual(body1["deposit_amount"], 3600.0)
+        self.assertEqual(len(body1["line_items"]), 1)
+        self.assertEqual(len(body1["milestones"]), 3)
+
+        for secret_key in ("source_notes", "signed_ip", "public_token", "events_count"):
+            self.assertNotIn(secret_key, body1)
+
+        res2 = self.client.get(
+            f"/api/public/proposals/{token}/",
+            REMOTE_ADDR="198.51.100.43",
+        )
+        self.assertEqual(res2.status_code, 200)
+        self.assertEqual(res2.json()["view_count"], 2)
+
+        proposal.refresh_from_db()
+        self.assertEqual(proposal.view_count, 2)
+        self.assertEqual(proposal.source_notes, "PRIVATE INTERNAL MARGIN NOTE: 38% target margin.")
+
+        viewed_events = list(
+            ProposalEvent.objects.filter(
+                proposal=proposal,
+                event_type=ProposalEvent.EventType.VIEWED,
+            ).order_by("created_at")
+        )
+        self.assertEqual(len(viewed_events), 2)
+        self.assertEqual(viewed_events[0].actor, "client")
+        self.assertEqual(viewed_events[0].ip_address, "198.51.100.42")
+        self.assertEqual(viewed_events[0].payload["channel"], "public_portal")
+        self.assertEqual(viewed_events[0].payload["view_count"], 1)
+        self.assertEqual(viewed_events[1].payload["view_count"], 2)
+
+    def test_public_sign_and_pay_deposit_flow_enforces_fsm_and_hides_internal_fields(
+        self,
+    ) -> None:
+        """POST /api/public/proposals/<token>/sign/ and /pay-deposit/ enforce FSM and return public projections."""
+        proposal = self._create_sent_proposal()
+        token = make_public_token(proposal.id)
+
+        # Deposit before signature must fail with 409
+        premature_pay = self.client.post(
+            f"/api/public/proposals/{token}/pay-deposit/",
+            data="{}",
+            content_type="application/json",
+        )
+        self.assertEqual(premature_pay.status_code, 409)
+        self.assertEqual(premature_pay.json()["code"], "invalid_state_transition")
+
+        # Missing signerName returns 400
+        bad_sign = self.client.post(
+            f"/api/public/proposals/{token}/sign/",
+            data=json.dumps({"signerName": "   "}),
+            content_type="application/json",
+        )
+        self.assertEqual(bad_sign.status_code, 400)
+        self.assertEqual(bad_sign.json()["code"], "missing_field")
+
+        # Binding public signature
+        sign_res = self.client.post(
+            f"/api/public/proposals/{token}/sign/",
+            data=json.dumps(
+                {
+                    "signerName": "Lucas Meyer",
+                    "signatureImage": "data:image/png;base64,iVBORw0KGgo=",
+                }
+            ),
+            content_type="application/json",
+            REMOTE_ADDR="203.0.113.77",
+        )
+        self.assertEqual(sign_res.status_code, 200)
+        signed_body = sign_res.json()
+        self.assertEqual(signed_body["status"], Proposal.Status.SIGNED)
+        self.assertEqual(signed_body["signed_by_name"], "Lucas Meyer")
+        self.assertEqual(len(signed_body["signature_hash"]), 64)
+        self.assertNotIn("source_notes", signed_body)
+        self.assertNotIn("signed_ip", signed_body)
+
+        proposal.refresh_from_db()
+        self.assertEqual(proposal.signed_ip, "203.0.113.77")
+
+        # Public deposit payment
+        pay_res = self.client.post(
+            f"/api/public/proposals/{token}/pay-deposit/",
+            data="{}",
+            content_type="application/json",
+            REMOTE_ADDR="203.0.113.77",
+        )
+        self.assertEqual(pay_res.status_code, 200)
+        paid_body = pay_res.json()
+        self.assertEqual(paid_body["status"], Proposal.Status.DEPOSIT_PAID)
+        self.assertIsNotNone(paid_body["deposit_paid_at"])
+        self.assertNotIn("source_notes", paid_body)
+        self.assertNotIn("signed_ip", paid_body)
+
+        event_types = list(
+            ProposalEvent.objects.filter(proposal=proposal)
+            .order_by("created_at")
+            .values_list("event_type", flat=True)
+        )
+        self.assertEqual(
+            event_types,
+            [ProposalEvent.EventType.SIGNED, ProposalEvent.EventType.DEPOSIT_PAID],
+        )
+
+    def test_public_portal_rejects_tampered_expired_missing_and_wrong_method_requests(
+        self,
+    ) -> None:
+        """Public portal endpoints return 401 on invalid/expired tokens, 404 on deleted proposals, and 405 on wrong methods."""
+        proposal = self._create_sent_proposal()
+        valid_token = make_public_token(proposal.id)
+        tampered_token = f"{valid_token[:-2]}zz"
+
+        for endpoint, method in (
+            (f"/api/public/proposals/{tampered_token}/", "get"),
+            (f"/api/public/proposals/{tampered_token}/sign/", "post"),
+            (f"/api/public/proposals/{tampered_token}/pay-deposit/", "post"),
+        ):
+            res = getattr(self.client, method)(
+                endpoint,
+                data=json.dumps({"signerName": "Test"}) if method == "post" else None,
+                content_type="application/json" if method == "post" else None,
+            )
+            self.assertEqual(res.status_code, 401)
+            self.assertEqual(res.json()["code"], "invalid_token")
+
+        # Expired token -> 401 token_expired
+        with mock.patch("django.core.signing.time.time", return_value=1_700_000_000):
+            old_token = make_public_token(proposal.id)
+        with override_settings(PUBLIC_PORTAL_TOKEN_MAX_AGE=60):
+            with mock.patch("django.core.signing.time.time", return_value=1_700_000_120):
+                expired_res = self.client.get(f"/api/public/proposals/{old_token}/")
+        self.assertEqual(expired_res.status_code, 401)
+        self.assertEqual(expired_res.json()["code"], "expired_token")
+
+        # Signed token pointing to deleted proposal -> 404
+        ghost_token = make_public_token(uuid.uuid4())
+        ghost_res = self.client.get(f"/api/public/proposals/{ghost_token}/")
+        self.assertEqual(ghost_res.status_code, 404)
+        self.assertEqual(ghost_res.json()["code"], "proposal_not_found")
+
+        # Wrong HTTP methods -> 405
+        self.assertEqual(
+            self.client.post(
+                f"/api/public/proposals/{valid_token}/",
+                data="{}",
+                content_type="application/json",
+            ).status_code,
+            405,
+        )
+        self.assertEqual(self.client.get(f"/api/public/proposals/{valid_token}/sign/").status_code, 405)
+        self.assertEqual(
+            self.client.get(f"/api/public/proposals/{valid_token}/pay-deposit/").status_code,
+            405,
+        )
+
+        # OpenAPI schema documents all 3 public endpoints
+        schema_paths = self.client.get("/api/schema/").json()["paths"]
+        self.assertIn("/api/public/proposals/{token}/", schema_paths)
+        self.assertIn("/api/public/proposals/{token}/sign/", schema_paths)
+        self.assertIn("/api/public/proposals/{token}/pay-deposit/", schema_paths)

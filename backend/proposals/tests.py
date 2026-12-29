@@ -2327,3 +2327,121 @@ class ProposalCsvExportTests(TestCase):
 
         schema_paths = self.client.get("/api/schema/").json()["paths"]
         self.assertIn("/api/proposals/export.csv", schema_paths)
+
+
+class MiddlewareHardeningTests(TestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        caches["default"].clear()
+
+    def tearDown(self) -> None:
+        caches["default"].clear()
+        super().tearDown()
+
+    def test_security_headers_and_request_id_propagation_and_sanitization(self) -> None:
+        """SecurityHeadersMiddleware attaches strict security headers and validates/propagates X-Request-ID."""
+        res_generated = self.client.get("/api/health/")
+        self.assertEqual(res_generated.status_code, 200)
+        generated_id = res_generated["X-Request-ID"]
+        uuid.UUID(generated_id)
+        self.assertEqual(res_generated["X-Content-Type-Options"], "nosniff")
+        self.assertEqual(res_generated["Referrer-Policy"], "strict-origin-when-cross-origin")
+        self.assertEqual(res_generated["X-Frame-Options"], "DENY")
+        self.assertEqual(
+            res_generated["Permissions-Policy"],
+            "camera=(), microphone=(), geolocation=()",
+        )
+        self.assertEqual(res_generated["Cross-Origin-Opener-Policy"], "same-origin")
+        self.assertEqual(res_generated["Cross-Origin-Resource-Policy"], "cross-origin")
+        self.assertEqual(res_generated["Cache-Control"], "no-store")
+        self.assertEqual(res_generated["Pragma"], "no-cache")
+
+        # Valid incoming X-Request-ID is echoed verbatim
+        res_echo = self.client.get("/api/health/", HTTP_X_REQUEST_ID="req-closeai_2026.01")
+        self.assertEqual(res_echo.status_code, 200)
+        self.assertEqual(res_echo["X-Request-ID"], "req-closeai_2026.01")
+
+        # Unsafe or oversized X-Request-ID is replaced with a fresh UUID4
+        for unsafe_id in ("bad\r\nheader", "space not allowed", "x" * 65):
+            res_sanitized = self.client.get("/api/health/", HTTP_X_REQUEST_ID=unsafe_id)
+            self.assertNotEqual(res_sanitized["X-Request-ID"], unsafe_id)
+            uuid.UUID(res_sanitized["X-Request-ID"])
+
+    def test_sliding_window_rate_limit_enforces_429_retry_after_and_window_recovery(self) -> None:
+        """SlidingWindowRateLimitMiddleware returns 429 + Retry-After on burst, isolates IPs, and recovers after window."""
+        with override_settings(
+            RATE_LIMIT_ENABLED=True,
+            RATE_LIMIT_REQUESTS=2,
+            RATE_LIMIT_WINDOW_SECONDS=30,
+            RATE_LIMIT_EXEMPT_PATHS=["/api/health/"],
+        ):
+            with mock.patch("closeai_backend.middleware.time.time", return_value=1_700_000_000.0):
+                r1 = self.client.get("/api/schema/", HTTP_X_FORWARDED_FOR="198.51.100.10")
+                self.assertEqual(r1.status_code, 200)
+                self.assertEqual(r1["X-RateLimit-Limit"], "2")
+                self.assertEqual(r1["X-RateLimit-Remaining"], "1")
+                self.assertEqual(r1["X-RateLimit-Reset"], "1700000030")
+
+            with mock.patch("closeai_backend.middleware.time.time", return_value=1_700_000_005.0):
+                r2 = self.client.get("/api/schema/", HTTP_X_FORWARDED_FOR="198.51.100.10")
+                self.assertEqual(r2.status_code, 200)
+                self.assertEqual(r2["X-RateLimit-Remaining"], "0")
+
+            # 3rd request within 30s window triggers 429 with security & CORS headers intact
+            with mock.patch("closeai_backend.middleware.time.time", return_value=1_700_000_010.0):
+                r3 = self.client.get(
+                    "/api/schema/",
+                    HTTP_X_FORWARDED_FOR="198.51.100.10",
+                    HTTP_X_REQUEST_ID="burst-trace-1",
+                )
+                self.assertEqual(r3.status_code, 429)
+                self.assertEqual(r3["Retry-After"], "20")
+                self.assertEqual(r3["X-RateLimit-Limit"], "2")
+                self.assertEqual(r3["X-RateLimit-Remaining"], "0")
+                self.assertEqual(r3["X-RateLimit-Reset"], "1700000030")
+                self.assertEqual(r3["X-Request-ID"], "burst-trace-1")
+                self.assertEqual(r3["X-Content-Type-Options"], "nosniff")
+                self.assertEqual(r3["Cache-Control"], "no-store")
+                body = r3.json()
+                self.assertEqual(body["code"], "rate_limit_exceeded")
+                self.assertEqual(body["status"], 429)
+                self.assertEqual(body["details"]["retry_after"], 20)
+
+                # Exempt path and OPTIONS preflight remain allowed even when IP is saturated
+                exempt_res = self.client.get("/api/health/", HTTP_X_FORWARDED_FOR="198.51.100.10")
+                self.assertEqual(exempt_res.status_code, 200)
+                options_res = self.client.options("/api/schema/", HTTP_X_FORWARDED_FOR="198.51.100.10")
+                self.assertEqual(options_res.status_code, 200)
+
+                # Different client IP has an independent sliding window
+                other_ip_res = self.client.get("/api/schema/", HTTP_X_FORWARDED_FOR="198.51.100.11")
+                self.assertEqual(other_ip_res.status_code, 200)
+                self.assertEqual(other_ip_res["X-RateLimit-Remaining"], "1")
+
+            # After the first request ages out past 30s (at t + 31s), slot slides open again
+            with mock.patch("closeai_backend.middleware.time.time", return_value=1_700_000_031.0):
+                recovered = self.client.get("/api/schema/", HTTP_X_FORWARDED_FOR="198.51.100.10")
+                self.assertEqual(recovered.status_code, 200)
+                self.assertEqual(recovered["X-RateLimit-Remaining"], "0")
+                self.assertEqual(recovered["X-RateLimit-Reset"], "1700000035")
+
+    def test_rate_limit_disable_flag_and_cors_production_policy(self) -> None:
+        """RATE_LIMIT_ENABLED=False bypasses throttling and SimpleCorsMiddleware enforces CORS_ALLOW_ALL_ORIGINS=False."""
+        with override_settings(
+            RATE_LIMIT_ENABLED=False,
+            RATE_LIMIT_REQUESTS=1,
+            CORS_ALLOWED_ORIGINS=["https://app.closeai.io"],
+            CORS_ALLOW_ALL_ORIGINS=False,
+        ):
+            r_allowed = self.client.get("/api/schema/", HTTP_ORIGIN="https://app.closeai.io")
+            self.assertEqual(r_allowed.status_code, 200)
+            self.assertEqual(r_allowed["Access-Control-Allow-Origin"], "https://app.closeai.io")
+            self.assertEqual(r_allowed["Vary"], "Origin")
+            self.assertIn("X-Request-ID", r_allowed["Access-Control-Expose-Headers"])
+            self.assertIn("Retry-After", r_allowed["Access-Control-Expose-Headers"])
+
+            r_blocked_origin = self.client.get("/api/schema/", HTTP_ORIGIN="https://evil.example")
+            self.assertEqual(r_blocked_origin.status_code, 200)
+            self.assertNotIn("Access-Control-Allow-Origin", r_blocked_origin)
+            self.assertEqual(r_blocked_origin["Vary"], "Origin")
+            self.assertNotIn("X-RateLimit-Limit", r_blocked_origin)

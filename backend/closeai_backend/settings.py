@@ -60,6 +60,8 @@ INSTALLED_APPS = [
 
 MIDDLEWARE = [
     "closeai_backend.middleware.SimpleCorsMiddleware",
+    "closeai_backend.middleware.SecurityHeadersMiddleware",
+    "closeai_backend.middleware.SlidingWindowRateLimitMiddleware",
     "django.middleware.security.SecurityMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.common.CommonMiddleware",

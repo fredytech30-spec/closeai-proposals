@@ -18,9 +18,11 @@ from proposals.services import (
     generate_proposal,
     generate_proposal_follow_up,
     get_proposal,
+    get_proposal_analytics,
     get_public_proposal,
     list_proposal_events,
     list_proposals,
+    normalize_proposal_filters,
     pay_proposal_deposit,
     pay_public_proposal_deposit,
     send_proposal,
@@ -103,7 +105,16 @@ def api_schema(request: HttpRequest) -> JsonResponse:
             "paths": {
                 "/api/health/": {"get": {"summary": "Service health check"}},
                 "/api/schema/": {"get": {"summary": "OpenAPI 3.0.3 JSON schema"}},
-                "/api/proposals/": {"get": {"summary": "List all proposals"}},
+                "/api/proposals/": {
+                    "get": {
+                        "summary": "List proposals with optional status, currency, and search (?status=&currency=&q=) filters"
+                    }
+                },
+                "/api/proposals/analytics/": {
+                    "get": {
+                        "summary": "Retrieve ORM-aggregated pipeline KPIs, weighted revenue forecast, and engagement analytics"
+                    }
+                },
                 "/api/proposals/generate/": {
                     "post": {"summary": "Generate a priced proposal from discovery call notes"}
                 },
@@ -169,9 +180,45 @@ def health_check(request: HttpRequest) -> JsonResponse:
 @require_GET
 @api_error_handler
 def proposal_list(request: HttpRequest) -> JsonResponse:
-    proposals = list_proposals(seed_if_empty=True)
+    raw_status = request.GET.get("status")
+    raw_currency = request.GET.get("currency")
+    raw_q = request.GET.get("q")
+    filters = normalize_proposal_filters(
+        status=raw_status,
+        currency=raw_currency,
+        q=raw_q,
+    )
+    proposals = list_proposals(
+        status=raw_status,
+        currency=raw_currency,
+        q=raw_q,
+        seed_if_empty=True,
+    )
     serialized = [proposal.to_dict() for proposal in proposals]
-    return JsonResponse({"proposals": serialized, "count": len(serialized)})
+    return JsonResponse(
+        {
+            "proposals": serialized,
+            "count": len(serialized),
+            "filters": {
+                "status": ",".join(filters["statuses"]) if filters["statuses"] else None,
+                "currency": ",".join(filters["currencies"]) if filters["currencies"] else None,
+                "q": filters["q"] or None,
+            },
+        }
+    )
+
+
+@csrf_exempt
+@require_GET
+@api_error_handler
+def proposal_analytics(request: HttpRequest) -> JsonResponse:
+    analytics = get_proposal_analytics(
+        status=request.GET.get("status"),
+        currency=request.GET.get("currency"),
+        q=request.GET.get("q"),
+        seed_if_empty=True,
+    )
+    return JsonResponse(analytics)
 
 
 @csrf_exempt

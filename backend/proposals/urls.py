@@ -6,6 +6,7 @@ urlpatterns = [
     path("health/", views.health_check, name="health-check"),
     path("schema/", views.api_schema, name="api-schema"),
     path("proposals/", views.proposal_list, name="proposal-list"),
+    path("proposals/analytics/", views.proposal_analytics, name="proposal-analytics"),
     path("proposals/generate/", views.proposal_generate, name="proposal-generate"),
     path("proposals/<uuid:pk>/", views.proposal_detail, name="proposal-detail"),
     path("proposals/<uuid:pk>/duplicate/", views.proposal_duplicate, name="proposal-duplicate"),

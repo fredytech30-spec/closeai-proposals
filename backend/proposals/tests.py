@@ -1873,3 +1873,272 @@ class FollowUpEngineAndEndpointTests(TestCase):
 
         schema_paths = self.client.get("/api/schema/").json()["paths"]
         self.assertIn("/api/proposals/{id}/follow-up/", schema_paths)
+
+
+class ProposalFilteringAndAnalyticsTests(TestCase):
+    def _seed_dataset(self) -> list[Proposal]:
+        p_draft = Proposal.objects.create(
+            reference="CL-2026-701",
+            title="AI Document Pipeline — Alpha Fin",
+            client_name="Alice Martin",
+            client_company="Alpha Fin SAS",
+            client_email="alice@alphafin.eu",
+            currency=Proposal.Currency.EUR,
+            status=Proposal.Status.DRAFT,
+            tax_rate=Decimal("20.00"),
+            deposit_percent=30,
+            view_count=0,
+        )
+        LineItem.objects.create(
+            proposal=p_draft,
+            title="Discovery",
+            quantity=Decimal("2.00"),
+            unit_price=Decimal("2500.00"),
+        )  # subtotal=5000, tax=1000, total=6000, deposit=1800, weighted(0.15)=900
+
+        p_sent = Proposal.objects.create(
+            reference="CL-2026-702",
+            title="Revenue Cockpit — Beta Corp",
+            client_name="Bob Vance",
+            client_company="Beta Corp",
+            client_email="bob@betacorp.io",
+            currency=Proposal.Currency.EUR,
+            status=Proposal.Status.SENT,
+            tax_rate=Decimal("20.00"),
+            deposit_percent=30,
+            view_count=4,
+        )
+        LineItem.objects.create(
+            proposal=p_sent,
+            title="Engineering",
+            quantity=Decimal("1.00"),
+            unit_price=Decimal("10000.00"),
+        )  # subtotal=10000, tax=2000, total=12000, deposit=3600, weighted(0.45)=5400
+
+        p_signed = Proposal.objects.create(
+            reference="CL-2026-703",
+            title="Compliance Portal — Gamma Labs",
+            client_name="Clara Chen",
+            client_company="Gamma Labs Inc.",
+            client_email="clara@gammalabs.com",
+            currency=Proposal.Currency.USD,
+            status=Proposal.Status.SIGNED,
+            tax_rate=Decimal("0.00"),
+            deposit_percent=30,
+            view_count=2,
+        )
+        LineItem.objects.create(
+            proposal=p_signed,
+            title="Portal Build",
+            quantity=Decimal("1.00"),
+            unit_price=Decimal("8000.00"),
+        )  # subtotal=8000, tax=0, total=8000, deposit=2400, weighted(0.85)=6800
+
+        p_paid = Proposal.objects.create(
+            reference="CL-2026-704",
+            title="Mobile Money Gateway — Delta Pay",
+            client_name="David Kouassi",
+            client_company="Delta Pay CM",
+            client_email="david@deltapay.cm",
+            currency=Proposal.Currency.XAF,
+            status=Proposal.Status.DEPOSIT_PAID,
+            tax_rate=Decimal("10.00"),
+            deposit_percent=30,
+            view_count=6,
+        )
+        LineItem.objects.create(
+            proposal=p_paid,
+            title="Core Integration",
+            quantity=Decimal("1.00"),
+            unit_price=Decimal("1000000.00"),
+        )  # subtotal=1000000, tax=100000, total=1100000, deposit=330000, weighted(1.0)=1100000
+
+        ProposalEvent.objects.create(
+            proposal=p_sent,
+            event_type=ProposalEvent.EventType.SENT,
+            actor="studio",
+        )
+        ProposalEvent.objects.create(
+            proposal=p_signed,
+            event_type=ProposalEvent.EventType.SIGNED,
+            actor="Clara Chen",
+        )
+        ProposalEvent.objects.create(
+            proposal=p_paid,
+            event_type=ProposalEvent.EventType.DEPOSIT_PAID,
+            actor="client",
+        )
+        return [p_draft, p_sent, p_signed, p_paid]
+
+    def test_proposal_list_filtering_by_status_currency_and_search_query(self) -> None:
+        """GET /api/proposals/?status=&currency=&q= filters accurately and validates inputs."""
+        self._seed_dataset()
+
+        # Empty query params return full dataset cleanly
+        res_all = self.client.get("/api/proposals/?status=&currency=&q=")
+        self.assertEqual(res_all.status_code, 200)
+        all_data = res_all.json()
+        self.assertEqual(all_data["count"], 4)
+        self.assertEqual(all_data["filters"], {"status": None, "currency": None, "q": None})
+
+        # Single & multi-value status filter (case-insensitive)
+        res_signed_paid = self.client.get("/api/proposals/?status=signed,deposit_paid")
+        self.assertEqual(res_signed_paid.status_code, 200)
+        self.assertEqual(
+            {p["reference"] for p in res_signed_paid.json()["proposals"]},
+            {"CL-2026-703", "CL-2026-704"},
+        )
+
+        # Currency filter
+        res_eur = self.client.get("/api/proposals/?currency=eur")
+        self.assertEqual(res_eur.status_code, 200)
+        self.assertEqual(
+            {p["reference"] for p in res_eur.json()["proposals"]},
+            {"CL-2026-701", "CL-2026-702"},
+        )
+
+        # Search across reference, client_name, client_company, client_email, title
+        for q_term, expected_ref in (
+            ("CL-2026-703", "CL-2026-703"),
+            ("bob@betacorp.io", "CL-2026-702"),
+            ("Delta Pay CM", "CL-2026-704"),
+            ("alice martin", "CL-2026-701"),
+            ("Compliance Portal", "CL-2026-703"),
+        ):
+            res_q = self.client.get(f"/api/proposals/?q={q_term}")
+            self.assertEqual(res_q.status_code, 200)
+            self.assertEqual([p["reference"] for p in res_q.json()["proposals"]], [expected_ref])
+
+        # Combined filter
+        res_combo = self.client.get("/api/proposals/?status=SENT&currency=EUR&q=Beta")
+        self.assertEqual(res_combo.status_code, 200)
+        self.assertEqual(res_combo.json()["count"], 1)
+        self.assertEqual(res_combo.json()["proposals"][0]["reference"], "CL-2026-702")
+
+        # No matches returns 200 with empty list
+        res_empty = self.client.get("/api/proposals/?q=NoSuchClientAnywhere")
+        self.assertEqual(res_empty.status_code, 200)
+        self.assertEqual(res_empty.json()["count"], 0)
+        self.assertEqual(res_empty.json()["proposals"], [])
+
+        # Invalid filters return 400 validation_error
+        bad_status = self.client.get("/api/proposals/?status=CANCELLED")
+        self.assertEqual(bad_status.status_code, 400)
+        self.assertEqual(bad_status.json()["code"], "validation_error")
+
+        bad_currency = self.client.get("/api/proposals/?currency=GBP")
+        self.assertEqual(bad_currency.status_code, 400)
+        self.assertEqual(bad_currency.json()["code"], "validation_error")
+
+        too_long_q = self.client.get(f"/api/proposals/?q={'a' * 201}")
+        self.assertEqual(too_long_q.status_code, 400)
+        self.assertEqual(too_long_q.json()["code"], "validation_error")
+
+    def test_proposal_analytics_endpoint_kpis_weighted_forecast_and_filters(self) -> None:
+        """GET /api/proposals/analytics/ returns accurate ORM KPIs, funnel rates, and currency breakdowns."""
+        self._seed_dataset()
+
+        res = self.client.get("/api/proposals/analytics/")
+        self.assertEqual(res.status_code, 200)
+        body = res.json()
+
+        summary = body["summary"]
+        self.assertEqual(summary["total_proposals"], 4)
+        self.assertEqual(summary["draft_count"], 1)
+        self.assertEqual(summary["sent_count"], 1)
+        self.assertEqual(summary["signed_count"], 1)
+        self.assertEqual(summary["deposit_paid_count"], 1)
+        self.assertEqual(summary["sent_or_beyond_count"], 3)
+        self.assertEqual(summary["signed_or_beyond_count"], 2)
+        self.assertEqual(summary["signature_rate_percent"], 66.67)
+        self.assertEqual(summary["deposit_conversion_percent"], 50.0)
+        self.assertEqual(summary["win_rate_percent"], 25.0)
+
+        engagement = body["engagement"]
+        self.assertEqual(engagement["total_views"], 12)
+        self.assertEqual(engagement["viewed_proposals_count"], 3)
+        self.assertEqual(engagement["avg_views_per_proposal"], 3.0)
+        self.assertEqual(engagement["total_events"], 3)
+
+        by_currency = body["by_currency"]
+        self.assertEqual(by_currency["EUR"]["count"], 2)
+        self.assertEqual(by_currency["EUR"]["gross_subtotal"], 15000.0)
+        self.assertEqual(by_currency["EUR"]["gross_tax"], 3000.0)
+        self.assertEqual(by_currency["EUR"]["gross_total"], 18000.0)
+        self.assertEqual(by_currency["EUR"]["weighted_total"], 6300.0)
+        self.assertEqual(by_currency["EUR"]["signed_or_paid_total"], 0.0)
+        self.assertEqual(by_currency["EUR"]["deposit_expected_total"], 5400.0)
+        self.assertEqual(by_currency["EUR"]["deposit_collected_total"], 0.0)
+
+        self.assertEqual(by_currency["USD"]["gross_total"], 8000.0)
+        self.assertEqual(by_currency["USD"]["weighted_total"], 6800.0)
+        self.assertEqual(by_currency["USD"]["signed_or_paid_total"], 8000.0)
+        self.assertEqual(by_currency["USD"]["deposit_collected_total"], 0.0)
+
+        self.assertEqual(by_currency["XAF"]["gross_total"], 1100000.0)
+        self.assertEqual(by_currency["XAF"]["weighted_total"], 1100000.0)
+        self.assertEqual(by_currency["XAF"]["signed_or_paid_total"], 1100000.0)
+        self.assertEqual(by_currency["XAF"]["deposit_collected_total"], 330000.0)
+
+        by_status = {row["status"]: row for row in body["by_status"]}
+        self.assertEqual(set(by_status.keys()), {"DRAFT", "SENT", "SIGNED", "DEPOSIT_PAID"})
+        self.assertEqual(by_status["SENT"]["share_percent"], 25.0)
+        self.assertEqual(by_status["SENT"]["currencies"]["EUR"]["weighted_total"], 5400.0)
+
+        # Filtered analytics + empty-match analytics
+        filtered = self.client.get("/api/proposals/analytics/?currency=EUR&status=SENT").json()
+        self.assertEqual(filtered["summary"]["total_proposals"], 1)
+        self.assertEqual(filtered["by_currency"]["EUR"]["gross_total"], 12000.0)
+        self.assertEqual(filtered["engagement"]["total_events"], 1)
+
+        empty = self.client.get("/api/proposals/analytics/?q=DoesNotExist").json()
+        self.assertEqual(empty["summary"]["total_proposals"], 0)
+        self.assertEqual(empty["summary"]["win_rate_percent"], 0.0)
+        self.assertEqual(empty["by_currency"], {})
+        self.assertEqual(len(empty["by_status"]), 4)
+
+        # Invalid filter & wrong method & schema check
+        self.assertEqual(self.client.get("/api/proposals/analytics/?status=INVALID").status_code, 400)
+        self.assertEqual(self.client.post("/api/proposals/analytics/").status_code, 405)
+        schema_paths = self.client.get("/api/schema/").json()["paths"]
+        self.assertIn("/api/proposals/analytics/", schema_paths)
+
+    def test_analytics_and_list_avoid_n_plus_one_queries(self) -> None:
+        """Query count for get_proposal_analytics() and list_proposals() stays constant regardless of row count."""
+        from proposals.services import get_proposal_analytics, list_proposals
+
+        self._seed_dataset()
+        with self.assertNumQueries(2):
+            analytics_small = get_proposal_analytics(seed_if_empty=False)
+        with self.assertNumQueries(3):
+            listed_small = list_proposals(seed_if_empty=False)
+        self.assertEqual(analytics_small["summary"]["total_proposals"], 4)
+        self.assertEqual(len(listed_small), 4)
+
+        # Add 8 more proposals with line items and events -> query count must remain identical
+        for idx in range(8):
+            p = Proposal.objects.create(
+                reference=f"CL-2026-8{idx:02d}",
+                title=f"Scale Deal {idx}",
+                client_name=f"Client {idx}",
+                currency=Proposal.Currency.EUR,
+                status=Proposal.Status.SENT,
+            )
+            LineItem.objects.create(
+                proposal=p,
+                title="Sprint",
+                quantity=Decimal("1.00"),
+                unit_price=Decimal("3000.00"),
+            )
+            ProposalEvent.objects.create(
+                proposal=p,
+                event_type=ProposalEvent.EventType.CREATED,
+                actor="studio",
+            )
+
+        with self.assertNumQueries(2):
+            analytics_large = get_proposal_analytics(seed_if_empty=False)
+        with self.assertNumQueries(3):
+            listed_large = list_proposals(seed_if_empty=False)
+        self.assertEqual(analytics_large["summary"]["total_proposals"], 12)
+        self.assertEqual(len(listed_large), 12)

@@ -10,7 +10,20 @@ from typing import Any
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.validators import validate_email
 from django.db import IntegrityError, transaction
-from django.db.models import Count, F, prefetch_related_objects
+from django.db.models import (
+    Count,
+    DecimalField,
+    ExpressionWrapper,
+    F,
+    OuterRef,
+    Q,
+    QuerySet,
+    Subquery,
+    Sum,
+    Value,
+    prefetch_related_objects,
+)
+from django.db.models.functions import Coalesce
 from django.utils import timezone
 
 from proposals.engine import (
@@ -209,15 +222,361 @@ def get_proposal(pk) -> Proposal:
     return proposal
 
 
-def list_proposals(*, seed_if_empty: bool = True) -> list[Proposal]:
-    """Return all proposals ordered by newest first, seeding sample deals on empty DB."""
+STATUS_PIPELINE_WEIGHTS: dict[str, Decimal] = {
+    Proposal.Status.DRAFT: Decimal("0.15"),
+    Proposal.Status.SENT: Decimal("0.45"),
+    Proposal.Status.SIGNED: Decimal("0.85"),
+    Proposal.Status.DEPOSIT_PAID: Decimal("1.00"),
+}
+
+MAX_SEARCH_QUERY_LENGTH = 200
+
+
+def _quantize_money(value: Decimal | int | float | None) -> Decimal:
+    if value is None:
+        return Decimal("0.00")
+    return Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def _parse_filter_choices(
+    raw_value: str | None,
+    *,
+    field_name: str,
+    allowed_values: list[str] | tuple[str, ...],
+) -> list[str]:
+    if raw_value is None:
+        return []
+    if not isinstance(raw_value, str):
+        raise ValidationError(
+            f"Query parameter '{field_name}' must be a string.",
+            details={"field": field_name},
+        )
+    cleaned = raw_value.strip()
+    if not cleaned:
+        return []
+
+    tokens = [part.strip().upper() for part in cleaned.split(",") if part.strip()]
+    if not tokens:
+        return []
+
+    unique_tokens = list(dict.fromkeys(tokens))
+    allowed_set = set(allowed_values)
+    invalid = [token for token in unique_tokens if token not in allowed_set]
+    if invalid:
+        raise ValidationError(
+            f"Unsupported {field_name} filter '{invalid[0]}'.",
+            details={
+                "field": field_name,
+                "invalid": invalid,
+                "allowed": list(allowed_values),
+            },
+        )
+    return unique_tokens
+
+
+def normalize_proposal_filters(
+    *,
+    status: str | None = None,
+    currency: str | None = None,
+    q: str | None = None,
+) -> dict[str, Any]:
+    """Validate and normalize proposal list/analytics query filters."""
+    statuses = _parse_filter_choices(
+        status,
+        field_name="status",
+        allowed_values=list(Proposal.Status.values),
+    )
+    currencies = _parse_filter_choices(
+        currency,
+        field_name="currency",
+        allowed_values=list(Proposal.Currency.values),
+    )
+
+    if q is not None and not isinstance(q, str):
+        raise ValidationError(
+            "Query parameter 'q' must be a string.",
+            details={"field": "q"},
+        )
+    clean_q = (q or "").strip()
+    if len(clean_q) > MAX_SEARCH_QUERY_LENGTH:
+        raise ValidationError(
+            f"Query parameter 'q' must not exceed {MAX_SEARCH_QUERY_LENGTH} characters.",
+            details={"field": "q", "max_length": MAX_SEARCH_QUERY_LENGTH},
+        )
+
+    return {
+        "statuses": statuses,
+        "currencies": currencies,
+        "q": clean_q,
+    }
+
+
+def build_proposals_queryset(
+    *,
+    status: str | None = None,
+    currency: str | None = None,
+    q: str | None = None,
+    seed_if_empty: bool = True,
+) -> tuple[QuerySet[Proposal], dict[str, Any]]:
+    """Build a filtered Proposal QuerySet with validated status, currency, and search query."""
+    filters = normalize_proposal_filters(status=status, currency=currency, q=q)
     if seed_if_empty:
         seed_sample_proposals()
-    return list(
-        Proposal.objects.prefetch_related("line_items", "milestones")
-        .annotate(_events_count=Count("events", distinct=True))
-        .all()
+
+    queryset = Proposal.objects.all()
+    if filters["statuses"]:
+        queryset = queryset.filter(status__in=filters["statuses"])
+    if filters["currencies"]:
+        queryset = queryset.filter(currency__in=filters["currencies"])
+    if filters["q"]:
+        term = filters["q"]
+        queryset = queryset.filter(
+            Q(reference__icontains=term)
+            | Q(title__icontains=term)
+            | Q(client_name__icontains=term)
+            | Q(client_company__icontains=term)
+            | Q(client_email__icontains=term)
+        )
+    return queryset, filters
+
+
+def list_proposals(
+    *,
+    status: str | None = None,
+    currency: str | None = None,
+    q: str | None = None,
+    seed_if_empty: bool = True,
+) -> list[Proposal]:
+    """Return filtered proposals ordered by newest first, seeding sample deals on empty DB."""
+    queryset, _ = build_proposals_queryset(
+        status=status,
+        currency=currency,
+        q=q,
+        seed_if_empty=seed_if_empty,
     )
+    return list(
+        queryset.prefetch_related("line_items", "milestones")
+        .annotate(_events_count=Count("events", distinct=True))
+    )
+
+
+def get_proposal_analytics(
+    *,
+    status: str | None = None,
+    currency: str | None = None,
+    q: str | None = None,
+    seed_if_empty: bool = True,
+) -> dict[str, Any]:
+    """Compute pipeline KPIs, weighted revenue forecast, and engagement metrics via ORM without N+1."""
+    queryset, filters = build_proposals_queryset(
+        status=status,
+        currency=currency,
+        q=q,
+        seed_if_empty=seed_if_empty,
+    )
+
+    line_subtotal_sq = (
+        LineItem.objects.filter(proposal_id=OuterRef("pk"))
+        .values("proposal_id")
+        .annotate(
+            item_subtotal=Sum(
+                F("quantity") * F("unit_price"),
+                output_field=DecimalField(max_digits=20, decimal_places=2),
+            )
+        )
+        .values("item_subtotal")[:1]
+    )
+
+    subtotal_expr = Coalesce(
+        Subquery(line_subtotal_sq, output_field=DecimalField(max_digits=20, decimal_places=2)),
+        Value(Decimal("0.00")),
+        output_field=DecimalField(max_digits=20, decimal_places=2),
+    )
+    tax_expr = ExpressionWrapper(
+        subtotal_expr * F("tax_rate") / Value(Decimal("100.00")),
+        output_field=DecimalField(max_digits=20, decimal_places=2),
+    )
+    total_expr = ExpressionWrapper(
+        subtotal_expr + tax_expr,
+        output_field=DecimalField(max_digits=20, decimal_places=2),
+    )
+    deposit_expr = ExpressionWrapper(
+        total_expr * F("deposit_percent") / Value(Decimal("100.00")),
+        output_field=DecimalField(max_digits=20, decimal_places=2),
+    )
+
+    grouped_rows = list(
+        queryset.annotate(
+            _subtotal=subtotal_expr,
+            _tax=tax_expr,
+            _total=total_expr,
+            _deposit=deposit_expr,
+        )
+        .values("status", "currency")
+        .annotate(
+            proposal_count=Count("id"),
+            total_views=Coalesce(Sum("view_count"), 0),
+            viewed_count=Count("id", filter=Q(view_count__gt=0)),
+            gross_subtotal=Coalesce(Sum("_subtotal"), Value(Decimal("0.00"))),
+            gross_tax=Coalesce(Sum("_tax"), Value(Decimal("0.00"))),
+            gross_total=Coalesce(Sum("_total"), Value(Decimal("0.00"))),
+            deposit_total=Coalesce(Sum("_deposit"), Value(Decimal("0.00"))),
+        )
+    )
+
+    total_events = ProposalEvent.objects.filter(proposal__in=queryset).count()
+
+    status_buckets: dict[str, dict[str, Any]] = {
+        st: {
+            "status": st,
+            "weight": float(STATUS_PIPELINE_WEIGHTS[st]),
+            "count": 0,
+            "currencies": {},
+        }
+        for st in Proposal.Status.values
+    }
+    currency_buckets: dict[str, dict[str, Decimal | int]] = {}
+
+    total_proposals = 0
+    total_views = 0
+    viewed_proposals_count = 0
+
+    for row in grouped_rows:
+        st = row["status"]
+        curr = row["currency"]
+        count = int(row["proposal_count"] or 0)
+        views = int(row["total_views"] or 0)
+        viewed = int(row["viewed_count"] or 0)
+        gross_subtotal = _quantize_money(row["gross_subtotal"])
+        gross_tax = _quantize_money(row["gross_tax"])
+        gross_total = _quantize_money(row["gross_total"])
+        deposit_total = _quantize_money(row["deposit_total"])
+        weight = STATUS_PIPELINE_WEIGHTS.get(st, Decimal("0.00"))
+        weighted_total = _quantize_money(gross_total * weight)
+
+        total_proposals += count
+        total_views += views
+        viewed_proposals_count += viewed
+
+        st_bucket = status_buckets[st]
+        st_bucket["count"] += count
+        st_bucket["currencies"][curr] = {
+            "count": count,
+            "gross_subtotal": float(gross_subtotal),
+            "gross_tax": float(gross_tax),
+            "gross_total": float(gross_total),
+            "weighted_total": float(weighted_total),
+            "deposit_total": float(deposit_total),
+        }
+
+        curr_bucket = currency_buckets.setdefault(
+            curr,
+            {
+                "count": 0,
+                "gross_subtotal": Decimal("0.00"),
+                "gross_tax": Decimal("0.00"),
+                "gross_total": Decimal("0.00"),
+                "weighted_total": Decimal("0.00"),
+                "signed_or_paid_total": Decimal("0.00"),
+                "deposit_expected_total": Decimal("0.00"),
+                "deposit_collected_total": Decimal("0.00"),
+            },
+        )
+        curr_bucket["count"] += count
+        curr_bucket["gross_subtotal"] += gross_subtotal
+        curr_bucket["gross_tax"] += gross_tax
+        curr_bucket["gross_total"] += gross_total
+        curr_bucket["weighted_total"] += weighted_total
+        curr_bucket["deposit_expected_total"] += deposit_total
+        if st in {Proposal.Status.SIGNED, Proposal.Status.DEPOSIT_PAID}:
+            curr_bucket["signed_or_paid_total"] += gross_total
+        if st == Proposal.Status.DEPOSIT_PAID:
+            curr_bucket["deposit_collected_total"] += deposit_total
+
+    by_status: list[dict[str, Any]] = []
+    for st in Proposal.Status.values:
+        bucket = status_buckets[st]
+        share = round((bucket["count"] / total_proposals) * 100, 2) if total_proposals else 0.0
+        by_status.append(
+            {
+                "status": bucket["status"],
+                "weight": bucket["weight"],
+                "count": bucket["count"],
+                "share_percent": share,
+                "currencies": {
+                    curr: bucket["currencies"][curr]
+                    for curr in sorted(bucket["currencies"])
+                },
+            }
+        )
+
+    by_currency = {
+        curr: {
+            "currency": curr,
+            "count": int(vals["count"]),
+            "gross_subtotal": float(_quantize_money(vals["gross_subtotal"])),
+            "gross_tax": float(_quantize_money(vals["gross_tax"])),
+            "gross_total": float(_quantize_money(vals["gross_total"])),
+            "weighted_total": float(_quantize_money(vals["weighted_total"])),
+            "signed_or_paid_total": float(_quantize_money(vals["signed_or_paid_total"])),
+            "deposit_expected_total": float(_quantize_money(vals["deposit_expected_total"])),
+            "deposit_collected_total": float(_quantize_money(vals["deposit_collected_total"])),
+        }
+        for curr, vals in sorted(currency_buckets.items())
+    }
+
+    draft_count = status_buckets[Proposal.Status.DRAFT]["count"]
+    sent_count = status_buckets[Proposal.Status.SENT]["count"]
+    signed_count = status_buckets[Proposal.Status.SIGNED]["count"]
+    deposit_paid_count = status_buckets[Proposal.Status.DEPOSIT_PAID]["count"]
+    sent_or_beyond_count = sent_count + signed_count + deposit_paid_count
+    signed_or_beyond_count = signed_count + deposit_paid_count
+
+    signature_rate_percent = (
+        round((signed_or_beyond_count / sent_or_beyond_count) * 100, 2)
+        if sent_or_beyond_count
+        else 0.0
+    )
+    deposit_conversion_percent = (
+        round((deposit_paid_count / signed_or_beyond_count) * 100, 2)
+        if signed_or_beyond_count
+        else 0.0
+    )
+    win_rate_percent = (
+        round((deposit_paid_count / total_proposals) * 100, 2)
+        if total_proposals
+        else 0.0
+    )
+    avg_views = round(total_views / total_proposals, 2) if total_proposals else 0.0
+
+    return {
+        "filters": {
+            "status": ",".join(filters["statuses"]) if filters["statuses"] else None,
+            "currency": ",".join(filters["currencies"]) if filters["currencies"] else None,
+            "q": filters["q"] or None,
+        },
+        "summary": {
+            "total_proposals": total_proposals,
+            "draft_count": draft_count,
+            "sent_count": sent_count,
+            "signed_count": signed_count,
+            "deposit_paid_count": deposit_paid_count,
+            "sent_or_beyond_count": sent_or_beyond_count,
+            "signed_or_beyond_count": signed_or_beyond_count,
+            "signature_rate_percent": signature_rate_percent,
+            "deposit_conversion_percent": deposit_conversion_percent,
+            "win_rate_percent": win_rate_percent,
+        },
+        "engagement": {
+            "total_views": total_views,
+            "viewed_proposals_count": viewed_proposals_count,
+            "avg_views_per_proposal": avg_views,
+            "total_events": total_events,
+        },
+        "weights": {st: float(w) for st, w in STATUS_PIPELINE_WEIGHTS.items()},
+        "by_status": by_status,
+        "by_currency": by_currency,
+    }
 
 
 def list_proposal_events(

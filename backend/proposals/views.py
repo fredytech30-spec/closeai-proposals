@@ -16,6 +16,7 @@ from proposals.services import (
     delete_proposal,
     duplicate_proposal,
     generate_proposal,
+    generate_proposal_follow_up,
     get_proposal,
     get_public_proposal,
     list_proposal_events,
@@ -118,6 +119,11 @@ def api_schema(request: HttpRequest) -> JsonResponse:
                 },
                 "/api/proposals/{id}/events/": {
                     "get": {"summary": "Retrieve the immutable audit event timeline for a proposal"}
+                },
+                "/api/proposals/{id}/follow-up/": {
+                    "post": {
+                        "summary": "Generate a 3-tone (consultative, executive, urgent) FR/EN follow-up message"
+                    }
                 },
                 "/api/proposals/{id}/send/": {"post": {"summary": "Mark proposal as SENT"}},
                 "/api/proposals/{id}/sign/": {
@@ -280,6 +286,42 @@ def proposal_sign(request: HttpRequest, pk) -> JsonResponse:
 def proposal_pay_deposit(request: HttpRequest, pk) -> JsonResponse:
     proposal = pay_proposal_deposit(pk, client_ip=_extract_client_ip(request))
     return JsonResponse(proposal.to_dict())
+
+
+@csrf_exempt
+@require_POST
+@api_error_handler
+def proposal_follow_up(request: HttpRequest, pk) -> JsonResponse:
+    payload = _parse_json_body(request)
+    tone = _extract_str(payload, "tone") or "consultative"
+    lang = _extract_str(payload, "lang", "language") or "en"
+    custom_context = _extract_optional_raw_str(
+        payload,
+        "custom_context",
+        "customContext",
+        "context",
+    )
+    public_url = _extract_optional_raw_str(payload, "public_url", "publicUrl")
+
+    proposal, follow_up = generate_proposal_follow_up(
+        pk,
+        tone=tone,
+        lang=lang,
+        custom_context=custom_context,
+        public_url=public_url,
+        client_ip=_extract_client_ip(request),
+    )
+
+    return JsonResponse(
+        {
+            "proposal_id": str(proposal.id),
+            "reference": proposal.reference,
+            "status": proposal.status,
+            "events_count": proposal._resolve_events_count(),
+            **follow_up,
+            "follow_up": follow_up,
+        }
+    )
 
 
 @csrf_exempt

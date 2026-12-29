@@ -1737,3 +1737,139 @@ class PublicPortalEndpointsTests(TestCase):
         self.assertIn("/api/public/proposals/{token}/", schema_paths)
         self.assertIn("/api/public/proposals/{token}/sign/", schema_paths)
         self.assertIn("/api/public/proposals/{token}/pay-deposit/", schema_paths)
+
+
+class FollowUpEngineAndEndpointTests(TestCase):
+    def _create_proposal(self, *, status: str = Proposal.Status.SENT) -> Proposal:
+        proposal = Proposal.objects.create(
+            reference="CL-2026-880",
+            title="AI Deal Copilot & Revenue Cockpit — Helix Cloud SAS",
+            client_name="Claire Bernard",
+            client_company="Helix Cloud SAS",
+            client_email="claire@helixcloud.eu",
+            currency=Proposal.Currency.EUR,
+            status=status,
+            executive_summary="Unified revenue analytics and AI deal copilot.",
+            deliverables=[
+                "Architecture & UX Design System",
+                "Revenue Analytics Cockpit",
+                "AI Deal Copilot & CRM Sync",
+            ],
+            tax_rate=Decimal("20.00"),
+            deposit_percent=30,
+            validity_days=14,
+        )
+        LineItem.objects.create(
+            proposal=proposal,
+            title="Platform Build",
+            description="Full-stack delivery",
+            quantity=Decimal("1.00"),
+            unit_price=Decimal("10000.00"),
+        )
+        return proposal
+
+    def test_follow_up_engine_generates_three_distinct_tones_in_fr_and_en(self) -> None:
+        """POST /api/proposals/<id>/follow-up/ produces distinct consultative, executive, and urgent messages in FR and EN."""
+        proposal = self._create_proposal(status=Proposal.Status.SENT)
+
+        for lang, expected_currency_fragment in (("fr", "12 000,00 €"), ("en", "€12,000.00")):
+            subjects = set()
+            bodies = set()
+            for tone in ("consultative", "executive", "urgent"):
+                res = self.client.post(
+                    f"/api/proposals/{proposal.id}/follow-up/",
+                    data=json.dumps({"tone": tone, "lang": lang}),
+                    content_type="application/json",
+                )
+                self.assertEqual(res.status_code, 200)
+                data = res.json()
+                self.assertEqual(data["tone"], tone)
+                self.assertEqual(data["lang"], lang)
+                self.assertEqual(data["engine"], "deterministic")
+                self.assertIn(proposal.reference, data["subject"])
+                self.assertIn("Helix Cloud SAS", data["subject"])
+                self.assertIn(expected_currency_fragment, data["body"])
+                self.assertIn("Claire", data["body"])
+                self.assertTrue(data["call_to_action"])
+                subjects.add(data["subject"])
+                bodies.add(data["body"])
+
+            self.assertEqual(len(subjects), 3, f"Expected 3 distinct subjects for lang={lang}")
+            self.assertEqual(len(bodies), 3, f"Expected 3 distinct bodies for lang={lang}")
+
+    def test_follow_up_endpoint_logs_audit_event_and_adapts_to_status(self) -> None:
+        """Follow-up logs ProposalEvent.FOLLOW_UP, includes customContext/publicUrl, and adapts to SIGNED proposals."""
+        proposal = self._create_proposal(status=Proposal.Status.SIGNED)
+
+        res = self.client.post(
+            f"/api/proposals/{proposal.id}/follow-up/",
+            data=json.dumps(
+                {
+                    "tone": "executive",
+                    "lang": "fr",
+                    "customContext": "Créneau kickoff disponible jeudi 10h.",
+                    "publicUrl": "https://app.closeai.example/portal?proposal=123",
+                }
+            ),
+            content_type="application/json",
+            REMOTE_ADDR="198.51.100.42",
+        )
+        self.assertEqual(res.status_code, 200)
+        body = res.json()
+        self.assertEqual(body["proposal_id"], str(proposal.id))
+        self.assertEqual(body["reference"], proposal.reference)
+        self.assertEqual(body["status"], Proposal.Status.SIGNED)
+        self.assertEqual(body["events_count"], 1)
+        self.assertIn("Créneau kickoff disponible jeudi 10h.", body["body"])
+        self.assertIn("https://app.closeai.example/portal?proposal=123", body["body"])
+        self.assertIn("3 600,00 €", body["body"])
+
+        event = ProposalEvent.objects.get(proposal=proposal)
+        self.assertEqual(event.event_type, ProposalEvent.EventType.FOLLOW_UP)
+        self.assertEqual(event.ip_address, "198.51.100.42")
+        self.assertEqual(event.payload["tone"], "executive")
+        self.assertEqual(event.payload["lang"], "fr")
+        self.assertTrue(event.payload["has_custom_context"])
+        self.assertEqual(event.payload["subject"], body["subject"])
+
+    def test_follow_up_endpoint_validates_inputs_errors_and_openapi_schema(self) -> None:
+        """Follow-up rejects invalid tone/lang/url/method with clean JSON errors and updates OpenAPI schema."""
+        proposal = self._create_proposal(status=Proposal.Status.DRAFT)
+
+        bad_tone = self.client.post(
+            f"/api/proposals/{proposal.id}/follow-up/",
+            data=json.dumps({"tone": "aggressive", "lang": "en"}),
+            content_type="application/json",
+        )
+        self.assertEqual(bad_tone.status_code, 400)
+        self.assertEqual(bad_tone.json()["code"], "validation_error")
+
+        bad_lang = self.client.post(
+            f"/api/proposals/{proposal.id}/follow-up/",
+            data=json.dumps({"tone": "urgent", "lang": "es"}),
+            content_type="application/json",
+        )
+        self.assertEqual(bad_lang.status_code, 400)
+        self.assertEqual(bad_lang.json()["code"], "validation_error")
+
+        bad_url = self.client.post(
+            f"/api/proposals/{proposal.id}/follow-up/",
+            data=json.dumps({"tone": "consultative", "lang": "en", "publicUrl": "javascript:alert(1)"}),
+            content_type="application/json",
+        )
+        self.assertEqual(bad_url.status_code, 400)
+        self.assertEqual(bad_url.json()["code"], "validation_error")
+
+        missing_res = self.client.post(
+            f"/api/proposals/{uuid.uuid4()}/follow-up/",
+            data=json.dumps({"tone": "consultative", "lang": "en"}),
+            content_type="application/json",
+        )
+        self.assertEqual(missing_res.status_code, 404)
+        self.assertEqual(missing_res.json()["code"], "proposal_not_found")
+
+        wrong_method = self.client.get(f"/api/proposals/{proposal.id}/follow-up/")
+        self.assertEqual(wrong_method.status_code, 405)
+
+        schema_paths = self.client.get("/api/schema/").json()["paths"]
+        self.assertIn("/api/proposals/{id}/follow-up/", schema_paths)

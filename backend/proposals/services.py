@@ -14,6 +14,9 @@ from django.db.models import Count, F, prefetch_related_objects
 from django.utils import timezone
 
 from proposals.engine import (
+    FOLLOW_UP_LANGS,
+    FOLLOW_UP_TONES,
+    generate_follow_up_payload,
     generate_proposal_payload,
     generate_reference,
     seed_sample_proposals,
@@ -1269,3 +1272,92 @@ def pay_public_proposal_deposit(
         actor="client",
         client_ip=client_ip,
     )
+
+
+def generate_proposal_follow_up(
+    pk,
+    *,
+    tone: str = "consultative",
+    lang: str = "en",
+    custom_context: str = "",
+    public_url: str = "",
+    actor: str = "studio",
+    client_ip: str | None = None,
+) -> tuple[Proposal, dict[str, Any]]:
+    """Generate a 3-tone FR/EN follow-up message and append a FOLLOW_UP audit event."""
+    normalized_tone = (tone or "").strip().lower() or "consultative"
+    if normalized_tone not in FOLLOW_UP_TONES:
+        raise ValidationError(
+            f"Unsupported follow-up tone '{tone}'. Allowed: {', '.join(FOLLOW_UP_TONES)}.",
+            details={"field": "tone", "allowed": list(FOLLOW_UP_TONES)},
+        )
+
+    raw_lang = (lang or "").strip().lower() or "en"
+    if raw_lang in FOLLOW_UP_LANGS:
+        normalized_lang = raw_lang
+    elif raw_lang.startswith("fr-") or raw_lang.startswith("fr_"):
+        normalized_lang = "fr"
+    elif raw_lang.startswith("en-") or raw_lang.startswith("en_"):
+        normalized_lang = "en"
+    else:
+        raise ValidationError(
+            f"Unsupported language '{lang}'. Allowed: {', '.join(FOLLOW_UP_LANGS)}.",
+            details={"field": "lang", "allowed": list(FOLLOW_UP_LANGS)},
+        )
+
+    clean_context = (custom_context or "").strip()
+    if len(clean_context) > 2000:
+        raise ValidationError(
+            "customContext must not exceed 2000 characters.",
+            details={"field": "customContext"},
+        )
+
+    clean_url = (public_url or "").strip()
+    if clean_url:
+        if len(clean_url) > 512 or not (
+            clean_url.startswith("https://")
+            or clean_url.startswith("http://")
+            or clean_url.startswith("/")
+        ):
+            raise ValidationError(
+                "publicUrl must be an http(s) URL or relative path within 512 characters.",
+                details={"field": "publicUrl"},
+            )
+
+    with transaction.atomic():
+        proposal = _get_locked_proposal_or_raise(pk)
+        prefetch_related_objects([proposal], "line_items", "milestones")
+
+        follow_up = generate_follow_up_payload(
+            proposal,
+            tone=normalized_tone,
+            lang=normalized_lang,
+            custom_context=clean_context,
+            public_url=clean_url,
+        )
+
+        record_proposal_event(
+            proposal,
+            ProposalEvent.EventType.FOLLOW_UP,
+            actor=actor,
+            ip_address=client_ip,
+            payload={
+                "tone": follow_up["tone"],
+                "lang": follow_up["lang"],
+                "subject": follow_up["subject"],
+                "engine": follow_up["engine"],
+                "status": proposal.status,
+                "has_custom_context": bool(clean_context),
+            },
+        )
+        hydrated = get_proposal(proposal.pk)
+
+    logger.info(
+        "proposal_follow_up_generated id=%s reference=%s tone=%s lang=%s engine=%s",
+        hydrated.id,
+        hydrated.reference,
+        follow_up["tone"],
+        follow_up["lang"],
+        follow_up["engine"],
+    )
+    return hydrated, follow_up

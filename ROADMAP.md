@@ -17,7 +17,7 @@
 - [x] [Backend] Ajouter filtrage/recherche sur `GET /api/proposals/` (`?status=&currency=&q=`) et `GET /api/proposals/analytics/` (KPIs ORM sans N+1) — `backend/proposals/services.py`, `backend/proposals/views.py`, `backend/proposals/urls.py`
 - [x] [Backend] Configurer `CACHES` (`LocMemCache`), `LOGGING` structuré et env vars CORS/Rate-Limit dans `settings.py` — `backend/closeai_backend/settings.py`
 - [x] [Backend] Durcir `middleware.py` avec `SecurityHeadersMiddleware` (`X-Request-ID`, `nosniff`, `Cache-Control: no-store`) et `SlidingWindowRateLimitMiddleware` (`429` + `Retry-After`) — `backend/closeai_backend/middleware.py`
-- [ ] [Backend] Upgrader `/api/schema/` en OpenAPI 3.1.0 complet et ajouter Swagger UI HTML sur `GET /api/docs/` + suite ≥ 25 tests Django — `backend/proposals/openapi.py`, `backend/proposals/views.py`, `backend/proposals/urls.py`, `backend/proposals/tests.py`
+- [x] [Backend] Upgrader `/api/schema/` en OpenAPI 3.1.0 complet et ajouter Swagger UI HTML sur `GET /api/docs/` + suite ≥ 25 tests Django — `backend/proposals/openapi.py`, `backend/proposals/views.py`, `backend/proposals/urls.py`, `backend/proposals/tests.py`
 
 ### Frontend (Angular 19 Standalone + Signals — 15 Tasks)
 - [ ] [Angular] Corriger le contrat API Django ↔ Angular (`notes`, `DEPOSIT_PAID → paid`, `patchProposal`) et extraire `ProposalApiService` — `frontend/src/app/core/api/proposal-api.service.ts`, `frontend/src/app/models/proposal.model.ts`

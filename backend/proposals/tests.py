@@ -200,11 +200,11 @@ class CloseAIProposalAPITests(TestCase):
         self.assertIsNone(proposal.deposit_paid_at)
 
     def test_openapi_schema_endpoint(self) -> None:
-        """GET /api/schema/ returns a valid OpenAPI 3.0.3 JSON contract."""
+        """GET /api/schema/ returns a valid OpenAPI 3.1.0 JSON contract."""
         res = self.client.get("/api/schema/")
         self.assertEqual(res.status_code, 200)
         payload = res.json()
-        self.assertEqual(payload["openapi"], "3.0.3")
+        self.assertEqual(payload["openapi"], "3.1.0")
         self.assertIn("/api/proposals/generate/", payload["paths"])
         self.assertIn("/api/proposals/{id}/sign/", payload["paths"])
 
@@ -2445,3 +2445,108 @@ class MiddlewareHardeningTests(TestCase):
             self.assertNotIn("Access-Control-Allow-Origin", r_blocked_origin)
             self.assertEqual(r_blocked_origin["Vary"], "Origin")
             self.assertNotIn("X-RateLimit-Limit", r_blocked_origin)
+
+
+class OpenApiAndDocsTests(TestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        caches["default"].clear()
+
+    def tearDown(self) -> None:
+        caches["default"].clear()
+        super().tearDown()
+
+    def _collect_refs(self, node) -> list[str]:
+        refs: list[str] = []
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if key == "$ref" and isinstance(value, str):
+                    refs.append(value)
+                else:
+                    refs.extend(self._collect_refs(value))
+        elif isinstance(node, list):
+            for item in node:
+                refs.extend(self._collect_refs(item))
+        return refs
+
+    def test_openapi_31_schema_covers_all_paths_components_and_valid_refs(self) -> None:
+        """GET /api/schema/ returns a complete OpenAPI 3.1.0 spec with valid $ref targets."""
+        res = self.client.get("/api/schema/")
+        self.assertEqual(res.status_code, 200)
+        spec = res.json()
+
+        self.assertEqual(spec["openapi"], "3.1.0")
+        self.assertEqual(spec["jsonSchemaDialect"], "https://spec.openapis.org/oas/3.1/dialect/base")
+        self.assertEqual(spec["info"]["title"], "CloseAI Proposals REST API")
+        self.assertEqual([t["name"] for t in spec["tags"]], ["System", "Proposals", "Public Portal"])
+
+        expected_paths = {
+            "/api/health/",
+            "/api/schema/",
+            "/api/docs/",
+            "/api/proposals/",
+            "/api/proposals/analytics/",
+            "/api/proposals/export.csv",
+            "/api/proposals/generate/",
+            "/api/proposals/{id}/",
+            "/api/proposals/{id}/duplicate/",
+            "/api/proposals/{id}/events/",
+            "/api/proposals/{id}/follow-up/",
+            "/api/proposals/{id}/send/",
+            "/api/proposals/{id}/sign/",
+            "/api/proposals/{id}/pay-deposit/",
+            "/api/public/proposals/{token}/",
+            "/api/public/proposals/{token}/sign/",
+            "/api/public/proposals/{token}/pay-deposit/",
+        }
+        self.assertEqual(set(spec["paths"].keys()), expected_paths)
+
+        schemas = spec["components"]["schemas"]
+        responses = spec["components"]["responses"]
+        for schema_name in (
+            "ErrorEnvelope",
+            "Proposal",
+            "PublicProposal",
+            "ProposalListResponse",
+            "ProposalAnalyticsResponse",
+            "ProposalEventsResponse",
+            "GenerateProposalRequest",
+            "PatchProposalRequest",
+            "SignProposalRequest",
+            "FollowUpRequest",
+            "FollowUpResponse",
+        ):
+            self.assertIn(schema_name, schemas)
+        self.assertEqual(schemas["Proposal"]["properties"]["signed_at"]["type"], ["string", "null"])
+        self.assertNotIn("source_notes", schemas["PublicProposal"]["properties"])
+        self.assertIn("source_notes", schemas["Proposal"]["properties"])
+
+        for ref in self._collect_refs(spec):
+            if ref.startswith("#/components/schemas/"):
+                target = ref.removeprefix("#/components/schemas/")
+                self.assertIn(target, schemas, msg=f"Dangling schema $ref: {ref}")
+            elif ref.startswith("#/components/responses/"):
+                target = ref.removeprefix("#/components/responses/")
+                self.assertIn(target, responses, msg=f"Dangling response $ref: {ref}")
+            else:
+                self.fail(f"Unexpected $ref format: {ref}")
+
+    def test_swagger_ui_docs_endpoint_renders_html_and_escapes_schema_url(self) -> None:
+        """GET /api/docs/ serves Swagger UI HTML backed by /api/schema/ and escapes custom URLs safely."""
+        from proposals.openapi import build_swagger_ui_html
+
+        res = self.client.get("/api/docs/")
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res["Content-Type"], "text/html; charset=utf-8")
+        self.assertEqual(res["X-Content-Type-Options"], "nosniff")
+        html_body = res.content.decode("utf-8")
+        self.assertIn("<!DOCTYPE html>", html_body)
+        self.assertIn("SwaggerUIBundle", html_body)
+        self.assertIn('"/api/schema/"', html_body)
+        self.assertIn("OpenAPI 3.1.0", html_body)
+
+        self.assertEqual(self.client.post("/api/docs/").status_code, 405)
+
+        escaped_html = build_swagger_ui_html(schema_url='"/api/schema/?x=<script>"')
+        self.assertNotIn('href=""/api/schema/?x=<script>""', escaped_html)
+        self.assertIn("&lt;script&gt;", escaped_html)

@@ -5,6 +5,7 @@ from proposals import views
 urlpatterns = [
     path("health/", views.health_check, name="health-check"),
     path("schema/", views.api_schema, name="api-schema"),
+    path("docs/", views.api_docs, name="api-docs"),
     path("proposals/", views.proposal_list, name="proposal-list"),
     path("proposals/analytics/", views.proposal_analytics, name="proposal-analytics"),
     path("proposals/export.csv", views.proposal_export_csv, name="proposal-export-csv"),

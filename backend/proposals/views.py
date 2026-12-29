@@ -13,6 +13,7 @@ from proposals.exceptions import (
 )
 from proposals.exporters import build_proposals_csv_filename, export_proposals_csv
 from proposals.models import Proposal
+from proposals.openapi import build_openapi_schema, build_swagger_ui_html
 from proposals.services import (
     delete_proposal,
     duplicate_proposal,
@@ -95,78 +96,19 @@ def _extract_client_ip(request: HttpRequest) -> str | None:
 @require_GET
 @api_error_handler
 def api_schema(request: HttpRequest) -> JsonResponse:
-    """Return an OpenAPI 3.0.3 JSON specification for the CloseAI REST API."""
-    return JsonResponse(
-        {
-            "openapi": "3.0.3",
-            "info": {
-                "title": "CloseAI Proposals REST API",
-                "version": "1.0.0",
-                "description": "B2B Call-to-Proposal, Client E-Signature & 30% Deposit Pipeline API.",
-            },
-            "paths": {
-                "/api/health/": {"get": {"summary": "Service health check"}},
-                "/api/schema/": {"get": {"summary": "OpenAPI 3.0.3 JSON schema"}},
-                "/api/proposals/": {
-                    "get": {
-                        "summary": "List proposals with optional status, currency, and search (?status=&currency=&q=) filters"
-                    }
-                },
-                "/api/proposals/analytics/": {
-                    "get": {
-                        "summary": "Retrieve ORM-aggregated pipeline KPIs, weighted revenue forecast, and engagement analytics"
-                    }
-                },
-                "/api/proposals/export.csv": {
-                    "get": {
-                        "summary": "Export filtered proposals as an accounting-ready UTF-8 BOM CSV with formula-injection protection"
-                    }
-                },
-                "/api/proposals/generate/": {
-                    "post": {"summary": "Generate a priced proposal from discovery call notes"}
-                },
-                "/api/proposals/{id}/": {
-                    "get": {"summary": "Retrieve proposal details"},
-                    "patch": {
-                        "summary": "Live-edit proposal metadata, line items, and milestones (100% guard + optimistic locking)"
-                    },
-                    "delete": {"summary": "Delete a proposal and its line items"},
-                },
-                "/api/proposals/{id}/duplicate/": {
-                    "post": {"summary": "Duplicate a proposal into a fresh DRAFT"}
-                },
-                "/api/proposals/{id}/events/": {
-                    "get": {"summary": "Retrieve the immutable audit event timeline for a proposal"}
-                },
-                "/api/proposals/{id}/follow-up/": {
-                    "post": {
-                        "summary": "Generate a 3-tone (consultative, executive, urgent) FR/EN follow-up message"
-                    }
-                },
-                "/api/proposals/{id}/send/": {"post": {"summary": "Mark proposal as SENT"}},
-                "/api/proposals/{id}/sign/": {
-                    "post": {"summary": "Record binding client e-signature (SIGNED)"}
-                },
-                "/api/proposals/{id}/pay-deposit/": {
-                    "post": {"summary": "Confirm 30% deposit payment (DEPOSIT_PAID)"}
-                },
-                "/api/public/proposals/{token}/": {
-                    "get": {
-                        "summary": "Retrieve signed-token client portal view with atomic view_count tracking"
-                    }
-                },
-                "/api/public/proposals/{token}/sign/": {
-                    "post": {
-                        "summary": "Record binding client e-signature via signed public portal token"
-                    }
-                },
-                "/api/public/proposals/{token}/pay-deposit/": {
-                    "post": {
-                        "summary": "Confirm client deposit payment via signed public portal token"
-                    }
-                },
-            },
-        }
+    """Return a complete OpenAPI 3.1.0 JSON specification for the CloseAI REST API."""
+    server_url = request.build_absolute_uri("/").rstrip("/") or "/"
+    return JsonResponse(build_openapi_schema(server_url=server_url))
+
+
+@csrf_exempt
+@require_GET
+@api_error_handler
+def api_docs(request: HttpRequest) -> HttpResponse:
+    """Render interactive Swagger UI HTML documentation backed by /api/schema/."""
+    return HttpResponse(
+        build_swagger_ui_html(schema_url="/api/schema/"),
+        content_type="text/html; charset=utf-8",
     )
 
 

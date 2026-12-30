@@ -98,6 +98,7 @@ type FilterStatus = 'all' | DealStatus;
             <button
               type="button"
               role="tab"
+              [attr.aria-selected]="selectedStatus() === filter"
               class="filter-pill"
               [class.filter-pill--active]="selectedStatus() === filter"
               (click)="selectedStatus.set(filter)"
@@ -149,6 +150,7 @@ type FilterStatus = 'all' | DealStatus;
               tabindex="0"
               (click)="selectProposal.emit(proposal)"
               (keydown.enter)="selectProposal.emit(proposal)"
+              (keydown.space)="$event.preventDefault(); selectProposal.emit(proposal)"
             >
               <div class="deal-primary">
                 <span class="deal-ref font-mono">{{ proposal.reference }}</span>
@@ -278,13 +280,16 @@ type FilterStatus = 'all' | DealStatus;
         align-items: center;
         gap: 6px;
         padding: 6px 11px;
-        border-radius: 999px;
+        border-radius: var(--radius-pill);
         border: 1px solid var(--border-hairline);
         background: var(--bg-surface);
         color: var(--ink-secondary);
         font-size: 12.5px;
         font-weight: 500;
-        transition: all 140ms ease;
+        transition:
+          background-color var(--motion-base) var(--ease-standard),
+          border-color var(--motion-base) var(--ease-standard),
+          color var(--motion-base) var(--ease-standard);
       }
 
       .filter-pill:hover {
@@ -295,17 +300,17 @@ type FilterStatus = 'all' | DealStatus;
       .filter-pill--active {
         background: var(--ink-primary);
         border-color: var(--ink-primary);
-        color: #ffffff;
+        color: var(--ink-on-accent);
       }
 
       .filter-pill--active .pill-count {
-        background: rgba(255, 255, 255, 0.18);
-        color: #ffffff;
+        background: var(--pill-active-badge-bg);
+        color: var(--ink-on-accent);
       }
 
       .pill-count {
         padding: 1px 6px;
-        border-radius: 999px;
+        border-radius: var(--radius-pill);
         background: var(--bg-subtle);
         color: var(--ink-secondary);
         font-size: 11px;
@@ -331,7 +336,7 @@ type FilterStatus = 'all' | DealStatus;
 
       .deal-table-head {
         height: 40px;
-        background: #fafafa;
+        background: var(--bg-surface-muted);
         border-bottom: 1px solid var(--border-hairline);
         font-size: 11.5px;
         font-weight: 600;
@@ -346,7 +351,7 @@ type FilterStatus = 'all' | DealStatus;
         padding-bottom: 12px;
         border-bottom: 1px solid var(--border-hairline);
         cursor: pointer;
-        transition: background-color 120ms ease;
+        transition: background-color var(--motion-fast) var(--ease-standard);
       }
 
       .deal-row:last-child {
@@ -354,12 +359,19 @@ type FilterStatus = 'all' | DealStatus;
       }
 
       .deal-row:hover {
-        background: #f9fafb;
+        background: var(--bg-surface-hover);
       }
 
       .deal-row:focus-visible {
-        outline: 2px solid var(--accent-indigo);
+        outline: var(--focus-outline-width) solid var(--accent-indigo);
         outline-offset: -2px;
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        .filter-pill,
+        .deal-row {
+          transition: none;
+        }
       }
 
       .deal-primary {

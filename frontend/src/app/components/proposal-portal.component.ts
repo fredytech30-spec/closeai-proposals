@@ -480,17 +480,26 @@ type PortalViewMode = 'agency' | 'client';
         border: none;
         background: transparent;
         padding: 5px 12px;
-        border-radius: 6px;
+        border-radius: var(--radius-sm);
         font-size: 12.5px;
         font-weight: 500;
         color: var(--ink-secondary);
-        transition: all 140ms ease;
+        transition:
+          background-color var(--motion-base) var(--ease-standard),
+          color var(--motion-base) var(--ease-standard),
+          box-shadow var(--motion-base) var(--ease-standard);
       }
 
       .segmented-btn--active {
         background: var(--bg-surface);
         color: var(--ink-primary);
         box-shadow: var(--shadow-xs);
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        .segmented-btn {
+          transition: none;
+        }
       }
 
       .agency-bar {
@@ -500,8 +509,8 @@ type PortalViewMode = 'agency' | 'client';
         justify-content: space-between;
         gap: 12px;
         flex-wrap: wrap;
-        background: #fafbff;
-        border-color: #dbeafe;
+        background: var(--accent-indigo-tint);
+        border-color: var(--border-indigo-soft);
       }
 
       .agency-bar-info {
@@ -560,9 +569,9 @@ type PortalViewMode = 'agency' | 'client';
       .brand-mark {
         width: 34px;
         height: 34px;
-        border-radius: 8px;
+        border-radius: var(--radius-md);
         background: var(--accent-indigo);
-        color: #ffffff;
+        color: var(--ink-on-accent);
         display: grid;
         place-items: center;
         font-weight: 700;
@@ -621,7 +630,7 @@ type PortalViewMode = 'agency' | 'client';
 
       .client-box {
         padding: 14px 16px;
-        background: #fafafa;
+        background: var(--bg-surface-muted);
         border: 1px solid var(--border-hairline);
         border-radius: var(--radius-md);
       }
@@ -674,7 +683,7 @@ type PortalViewMode = 'agency' | 'client';
         padding: 16px;
         border: 1px solid var(--border-hairline);
         border-radius: var(--radius-md);
-        background: #fcfcfd;
+        background: var(--bg-surface-soft);
       }
 
       .list-title {
@@ -722,7 +731,7 @@ type PortalViewMode = 'agency' | 'client';
       .pricing-table th {
         text-align: left;
         padding: 10px 14px;
-        background: #fafafa;
+        background: var(--bg-surface-muted);
         border-bottom: 1px solid var(--border-hairline);
         font-size: 11.5px;
         font-weight: 600;
@@ -770,7 +779,7 @@ type PortalViewMode = 'agency' | 'client';
 
       .total-row td {
         padding: 13px 14px;
-        background: #fafafa;
+        background: var(--bg-surface-muted);
         font-size: 15px;
         font-weight: 700;
         color: var(--ink-primary);
@@ -794,7 +803,7 @@ type PortalViewMode = 'agency' | 'client';
       }
 
       .milestone-card--paid {
-        border-color: #a7f3d0;
+        border-color: var(--border-emerald);
         background: var(--accent-emerald-soft);
       }
 
@@ -821,7 +830,7 @@ type PortalViewMode = 'agency' | 'client';
 
       .milestone-badge--paid {
         background: var(--accent-emerald);
-        color: #ffffff;
+        color: var(--ink-on-accent);
       }
 
       .milestone-label {
@@ -856,7 +865,7 @@ type PortalViewMode = 'agency' | 'client';
         display: flex;
         flex-direction: column;
         gap: 12px;
-        background: #fcfcfd;
+        background: var(--bg-surface-soft);
       }
 
       .closing-header {
@@ -877,9 +886,9 @@ type PortalViewMode = 'agency' | 'client';
         font-weight: 600;
         color: var(--accent-emerald);
         background: var(--accent-emerald-soft);
-        border: 1px solid #a7f3d0;
+        border: 1px solid var(--border-emerald);
         padding: 2px 8px;
-        border-radius: 999px;
+        border-radius: var(--radius-pill);
       }
 
       .sign-form {
@@ -921,7 +930,7 @@ type PortalViewMode = 'agency' | 'client';
       .signed-certificate {
         padding: 16px;
         background: var(--accent-emerald-soft);
-        border: 1px solid #a7f3d0;
+        border: 1px solid var(--border-emerald);
         border-radius: var(--radius-md);
         display: flex;
         flex-direction: column;
@@ -929,7 +938,7 @@ type PortalViewMode = 'agency' | 'client';
       }
 
       .sig-script {
-        font-family: Georgia, 'Times New Roman', serif;
+        font-family: var(--font-serif-sig);
         font-style: italic;
         font-size: 22px;
         color: var(--accent-emerald);
@@ -961,7 +970,7 @@ type PortalViewMode = 'agency' | 'client';
       .paid-banner {
         padding: 14px;
         background: var(--accent-emerald-soft);
-        border: 1px solid #a7f3d0;
+        border: 1px solid var(--border-emerald);
         border-radius: var(--radius-md);
         display: flex;
         flex-direction: column;

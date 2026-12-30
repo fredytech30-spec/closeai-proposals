@@ -1,0 +1,61 @@
+/* CloseAI Design System — A4 Client Proposal Print Stylesheet */
+
+@media print {
+  @page {
+    size: A4;
+    margin: 14mm 16mm;
+  }
+
+  html,
+  body {
+    background: var(--bg-surface) !important;
+    color: var(--ink-primary) !important;
+    font-size: 11.5pt;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  .no-print {
+    display: none !important;
+  }
+
+  .print-only {
+    display: block !important;
+  }
+
+  .card {
+    border: 1px solid var(--border-strong) !important;
+    box-shadow: none !important;
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  .milestone-card,
+  .closing-card,
+  .signed-certificate,
+  .list-box,
+  .pricing-table tr {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  .pricing-table thead {
+    display: table-header-group;
+  }
+
+  canvas,
+  img,
+  svg {
+    max-width: 100% !important;
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  .proposal-document {
+    max-width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: none !important;
+    box-shadow: none !important;
+  }
+}

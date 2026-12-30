@@ -2865,4 +2865,144 @@ class ProposalStoreOptimisticUiTests(TestCase):
         self.assertIn("prefers-reduced-motion", app_src)
 
 
+class DesignSystemModularityAndA11yTests(TestCase):
+    REPO_ROOT = Path(settings.BASE_DIR).parent
+    FRONTEND_SRC = REPO_ROOT / "frontend" / "src"
+    STYLES_DIR = FRONTEND_SRC / "styles"
+
+    @staticmethod
+    def _relative_luminance(hex_color: str) -> float:
+        hex_value = hex_color.lstrip("#")
+        channels = [int(hex_value[i : i + 2], 16) / 255.0 for i in (0, 2, 4)]
+        linear = [
+            c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
+            for c in channels
+        ]
+        return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+
+    @classmethod
+    def _contrast_ratio(cls, fg_hex: str, bg_hex: str) -> float:
+        l1 = cls._relative_luminance(fg_hex)
+        l2 = cls._relative_luminance(bg_hex)
+        lighter, darker = (l1, l2) if l1 >= l2 else (l2, l1)
+        return (lighter + 0.05) / (darker + 0.05)
+
+    def test_styles_entry_imports_modular_partials_and_enforces_zero_hex_outside_tokens(self) -> None:
+        """styles.css imports _tokens.css, _components.css, and _print.css; zero hardcoded hex outside _tokens.css."""
+        entry_path = self.FRONTEND_SRC / "styles.css"
+        tokens_path = self.STYLES_DIR / "_tokens.css"
+        components_path = self.STYLES_DIR / "_components.css"
+        print_path = self.STYLES_DIR / "_print.css"
+
+        for path in (entry_path, tokens_path, components_path, print_path):
+            self.assertTrue(path.is_file(), msg=f"Missing stylesheet file: {path}")
+
+        entry_src = entry_path.read_text(encoding="utf-8")
+        tokens_pos = entry_src.find("@import './styles/_tokens.css';")
+        components_pos = entry_src.find("@import './styles/_components.css';")
+        print_pos = entry_src.find("@import './styles/_print.css';")
+        self.assertGreaterEqual(tokens_pos, 0)
+        self.assertGreater(components_pos, tokens_pos)
+        self.assertGreater(print_pos, components_pos)
+
+        hex_pattern = re.compile(r"#[0-9a-fA-F]{3,8}\b")
+        for css_path in (entry_path, components_path, print_path):
+            self.assertIsNone(
+                hex_pattern.search(css_path.read_text(encoding="utf-8")),
+                msg=f"Hardcoded hex literal found in {css_path.name}; move to _tokens.css.",
+            )
+
+        for ts_path in (self.FRONTEND_SRC / "app").rglob("*.ts"):
+            self.assertIsNone(
+                hex_pattern.search(ts_path.read_text(encoding="utf-8")),
+                msg=f"Hardcoded hex literal found in {ts_path.relative_to(self.REPO_ROOT)}.",
+            )
+
+    def test_tokens_wcag_aa_contrast_and_motion_budget(self) -> None:
+        """All ink/background pairs in _tokens.css meet WCAG 2.1 AA >= 4.5:1 and motion tokens are < 220ms."""
+        tokens_src = (self.STYLES_DIR / "_tokens.css").read_text(encoding="utf-8")
+        tokens = dict(re.findall(r"(--[a-z0-9-]+)\s*:\s*([^;]+);", tokens_src))
+
+        for required_token in (
+            "--bg-canvas",
+            "--bg-surface",
+            "--bg-subtle",
+            "--ink-primary",
+            "--ink-secondary",
+            "--ink-muted",
+            "--ink-on-accent",
+            "--accent-indigo",
+            "--accent-emerald",
+            "--accent-amber",
+            "--accent-rose",
+            "--motion-fast",
+            "--motion-base",
+            "--motion-slow",
+        ):
+            self.assertIn(required_token, tokens)
+
+        contrast_pairs = [
+            ("--ink-primary", "--bg-canvas"),
+            ("--ink-primary", "--bg-surface"),
+            ("--ink-primary", "--bg-subtle"),
+            ("--ink-secondary", "--bg-canvas"),
+            ("--ink-secondary", "--bg-surface"),
+            ("--ink-secondary", "--bg-subtle"),
+            ("--ink-muted", "--bg-canvas"),
+            ("--ink-muted", "--bg-surface"),
+            ("--ink-muted", "--bg-subtle"),
+            ("--ink-on-accent", "--accent-indigo"),
+            ("--ink-on-accent", "--accent-emerald"),
+            ("--accent-indigo", "--accent-indigo-soft"),
+            ("--accent-emerald", "--accent-emerald-soft"),
+            ("--accent-amber", "--accent-amber-soft"),
+            ("--accent-rose", "--accent-rose-soft"),
+        ]
+        for fg_token, bg_token in contrast_pairs:
+            ratio = self._contrast_ratio(tokens[fg_token], tokens[bg_token])
+            self.assertGreaterEqual(
+                ratio,
+                4.5,
+                msg=f"WCAG 2.1 AA contrast failure for {fg_token} on {bg_token}: {ratio:.2f}:1",
+            )
+
+        for motion_token in ("--motion-fast", "--motion-base", "--motion-slow"):
+            ms_match = re.fullmatch(r"(\d+)ms", tokens[motion_token].strip())
+            self.assertIsNotNone(ms_match, msg=f"Invalid ms duration for {motion_token}")
+            self.assertLess(int(ms_match.group(1)), 220)
+
+    def test_components_and_print_partials_enforce_a11y_skeletons_and_a4_pdf(self) -> None:
+        """_components.css, _print.css, and pipeline rows enforce :focus-visible, reduced motion, Enter+Space, and A4 print."""
+        components_src = (self.STYLES_DIR / "_components.css").read_text(encoding="utf-8")
+        print_src = (self.STYLES_DIR / "_print.css").read_text(encoding="utf-8")
+        pipeline_src = (self.FRONTEND_SRC / "app" / "components" / "pipeline-board.component.ts").read_text(
+            encoding="utf-8"
+        )
+
+        for marker in (
+            "button:focus-visible",
+            '[role="button"]:focus-visible',
+            ".tabular-nums",
+            ".sr-only",
+            ".skeleton",
+            "@media (prefers-reduced-motion: reduce)",
+        ):
+            self.assertIn(marker, components_src)
+
+        for print_marker in (
+            "@media print",
+            "size: A4",
+            "margin: 14mm 16mm",
+            "break-inside: avoid",
+            ".no-print",
+            ".proposal-document",
+        ):
+            self.assertIn(print_marker, print_src)
+
+        self.assertIn("(keydown.enter)", pipeline_src)
+        self.assertIn("(keydown.space)", pipeline_src)
+        self.assertIn('[attr.aria-selected]="selectedStatus() === filter"', pipeline_src)
+
+
+
 

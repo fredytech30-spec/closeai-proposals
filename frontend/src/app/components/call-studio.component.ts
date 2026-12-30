@@ -308,12 +308,14 @@ import {
         display: flex;
         flex-direction: column;
         gap: 6px;
-        transition: border-color 140ms ease, background-color 140ms ease;
+        transition:
+          border-color var(--motion-base) var(--ease-standard),
+          background-color var(--motion-base) var(--ease-standard);
       }
 
       .preset-card:hover {
         border-color: var(--accent-indigo);
-        background: #fafbff;
+        background: var(--accent-indigo-tint);
       }
 
       .preset-card--active {
@@ -337,11 +339,17 @@ import {
       .preset-tag {
         font-size: 11px;
         color: var(--accent-indigo);
-        background: #ffffff;
-        border: 1px solid #c7d2fe;
+        background: var(--bg-surface);
+        border: 1px solid var(--border-indigo);
         padding: 2px 6px;
-        border-radius: 4px;
+        border-radius: var(--radius-xs);
         flex-shrink: 0;
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        .preset-card {
+          transition: none;
+        }
       }
 
       .preset-meta {

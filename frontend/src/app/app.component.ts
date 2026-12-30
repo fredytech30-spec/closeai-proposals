@@ -166,7 +166,7 @@ type ActiveView = 'pipeline' | 'studio' | 'portal';
         position: sticky;
         top: 0;
         z-index: 30;
-        background: rgba(255, 255, 255, 0.92);
+        background: var(--bg-navbar);
         backdrop-filter: blur(8px);
         border-bottom: 1px solid var(--border-hairline);
       }
@@ -201,9 +201,9 @@ type ActiveView = 'pipeline' | 'studio' | 'portal';
       .brand-badge {
         width: 26px;
         height: 26px;
-        border-radius: 6px;
+        border-radius: var(--radius-sm);
         background: var(--accent-indigo);
-        color: #ffffff;
+        color: var(--ink-on-accent);
         display: grid;
         place-items: center;
         font-size: 11px;
@@ -230,11 +230,13 @@ type ActiveView = 'pipeline' | 'studio' | 'portal';
         border: none;
         background: transparent;
         padding: 6px 11px;
-        border-radius: 6px;
+        border-radius: var(--radius-sm);
         font-size: 13px;
         font-weight: 500;
         color: var(--ink-secondary);
-        transition: background-color 140ms ease, color 140ms ease;
+        transition:
+          background-color var(--motion-base) var(--ease-standard),
+          color var(--motion-base) var(--ease-standard);
       }
 
       .nav-link:hover {
@@ -252,9 +254,9 @@ type ActiveView = 'pipeline' | 'studio' | 'portal';
         align-items: center;
         gap: 6px;
         padding: 4px 10px;
-        border-radius: 999px;
+        border-radius: var(--radius-pill);
         border: 1px solid var(--border-hairline);
-        background: #fafafa;
+        background: var(--bg-surface-muted);
         font-size: 11.5px;
         color: var(--ink-muted);
       }
@@ -263,11 +265,11 @@ type ActiveView = 'pipeline' | 'studio' | 'portal';
         width: 7px;
         height: 7px;
         border-radius: 50%;
-        background: #9ca3af;
+        background: var(--accent-neutral-dot);
       }
 
       .api-indicator--online {
-        border-color: #a7f3d0;
+        border-color: var(--border-emerald);
         background: var(--accent-emerald-soft);
         color: var(--accent-emerald);
       }

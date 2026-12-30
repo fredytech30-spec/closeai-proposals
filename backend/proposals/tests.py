@@ -2807,3 +2807,62 @@ class ToastAccessibilityAndStoreTests(TestCase):
         self.assertIn("inject(ToastStore)", app_src)
 
 
+class ProposalStoreOptimisticUiTests(TestCase):
+    REPO_ROOT = Path(settings.BASE_DIR).parent
+    FRONTEND_APP = REPO_ROOT / "frontend" / "src" / "app"
+
+    def test_proposal_store_signals_debounced_patch_saving_saved_and_rollback(self) -> None:
+        """ProposalStore implements reactive Signals, saving/saved state, debounced PATCH, rollback, and cleanup."""
+        state_path = self.FRONTEND_APP / "core" / "store" / "proposal-store.state.ts"
+        seed_path = self.FRONTEND_APP / "core" / "store" / "proposal-seed.data.ts"
+        store_path = self.FRONTEND_APP / "core" / "store" / "proposal.store.ts"
+        svc_path = self.FRONTEND_APP / "services" / "proposal.service.ts"
+        app_path = self.FRONTEND_APP / "app.component.ts"
+
+        for path in (state_path, seed_path, store_path, svc_path, app_path):
+            self.assertTrue(path.is_file(), msg=f"Missing ProposalStore file: {path}")
+
+        state_src = state_path.read_text(encoding="utf-8")
+        store_src = store_path.read_text(encoding="utf-8")
+        svc_src = svc_path.read_text(encoding="utf-8")
+        app_src = app_path.read_text(encoding="utf-8")
+
+        for helper_sym in (
+            "SaveState",
+            "DEFAULT_PATCH_DEBOUNCE_MS",
+            "mergePatchPayloads",
+            "applyOptimisticPatchToProposal",
+            "applyOptimisticStatusToProposal",
+            "applyOptimisticSignToProposal",
+            "applyOptimisticPayDepositToProposal",
+            "rollbackProposalItem",
+        ):
+            self.assertIn(helper_sym, state_src)
+
+        for store_marker in (
+            "implements OnDestroy",
+            "saveState = this._saveState.asReadonly()",
+            "saving = this._saving.asReadonly()",
+            "isSaving = computed(",
+            "isSaved = computed(",
+            "selectedProposal = computed<Proposal | null>(",
+            "queuePatch(",
+            "flushPatch(",
+            "runOptimisticMutation(",
+            "rollbackProposalItem(",
+            "ngOnDestroy(",
+        ):
+            self.assertIn(store_marker, store_src)
+
+        self.assertIn("inject(ProposalStore)", svc_src)
+        self.assertIn("saveState = this.store.saveState", svc_src)
+        self.assertIn("queuePatch(", svc_src)
+        self.assertIn("flushPatch(", svc_src)
+
+        self.assertIn("proposalService.saveState()", app_src)
+        self.assertIn("save-indicator", app_src)
+        self.assertIn("saveStateLabel()", app_src)
+        self.assertIn("prefers-reduced-motion", app_src)
+
+
+

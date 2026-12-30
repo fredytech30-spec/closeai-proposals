@@ -22,7 +22,7 @@
 ### Frontend (Angular 19 Standalone + Signals — 15 Tasks)
 - [x] [Angular] Corriger le contrat API Django ↔ Angular (`notes`, `DEPOSIT_PAID → paid`, `patchProposal`) et extraire `ProposalApiService` — `frontend/src/app/core/api/proposal-api.service.ts`, `frontend/src/app/models/proposal.model.ts`
 - [x] [Angular] Créer `ToastStore` et `ToastContainerComponent` accessibles (`role="status"`, `aria-live="polite"`, action Annuler) — `frontend/src/app/core/store/toast.store.ts`, `frontend/src/app/shared/toast-container.component.ts`
-- [ ] [Angular] Créer `ProposalStore` réactif Signals avec Optimistic UI, indicateur `saving/saved` et rollback sur erreur — `frontend/src/app/core/store/proposal.store.ts`, `frontend/src/app/services/proposal.service.ts`
+- [x] [Angular] Créer `ProposalStore` réactif Signals avec Optimistic UI, indicateur `saving/saved` et rollback sur erreur — `frontend/src/app/core/store/proposal.store.ts`, `frontend/src/app/services/proposal.service.ts`
 - [ ] [Angular] Restructurer le Design System CSS en partials modulaires (`_tokens.css`, `_components.css`, `_print.css`) avec `:focus-visible` et `prefers-reduced-motion` — `frontend/src/styles/`
 - [ ] [Angular] Implémenter le deep-linking URL (`?proposal=<id>&mode=client`) et la persistance d'état — `frontend/src/app/app.component.ts`
 - [ ] [Angular] Enrichir `PipelineBoardComponent` avec recherche temps réel, tri multi-colonnes, états vides illustrés et actions rapides — `frontend/src/app/components/pipeline-board.component.ts`

@@ -62,6 +62,21 @@ type ActiveView = 'pipeline' | 'studio' | 'portal';
           </div>
 
           <div class="nav-right">
+            @if (proposalService.saveState() !== 'idle') {
+              <div
+                class="save-indicator"
+                [class.save-indicator--saving]="proposalService.saveState() === 'saving'"
+                [class.save-indicator--saved]="proposalService.saveState() === 'saved'"
+                [class.save-indicator--error]="proposalService.saveState() === 'error'"
+                role="status"
+                aria-live="polite"
+                aria-atomic="true"
+              >
+                <span class="save-dot" aria-hidden="true"></span>
+                <span>{{ saveStateLabel() }}</span>
+              </div>
+            }
+
             <!-- Live Django REST API Indicator -->
             <div
               class="api-indicator"
@@ -261,6 +276,76 @@ type ActiveView = 'pipeline' | 'studio' | 'portal';
         background: var(--accent-emerald);
       }
 
+      .save-indicator {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 4px 10px;
+        border-radius: 999px;
+        border: 1px solid var(--border-hairline);
+        background: var(--bg-subtle);
+        color: var(--ink-secondary);
+        font-size: 11.5px;
+        font-weight: 500;
+        transition: background-color 160ms ease, border-color 160ms ease, color 160ms ease;
+      }
+
+      .save-dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: var(--ink-muted);
+      }
+
+      .save-indicator--saving {
+        border-color: var(--border-indigo);
+        background: var(--accent-indigo-soft);
+        color: var(--accent-indigo);
+      }
+
+      .save-indicator--saving .save-dot {
+        background: var(--accent-indigo);
+        animation: save-pulse 900ms ease-in-out infinite;
+      }
+
+      .save-indicator--saved {
+        border-color: var(--border-emerald);
+        background: var(--accent-emerald-soft);
+        color: var(--accent-emerald);
+      }
+
+      .save-indicator--saved .save-dot {
+        background: var(--accent-emerald);
+      }
+
+      .save-indicator--error {
+        border-color: var(--border-rose);
+        background: var(--accent-rose-soft);
+        color: var(--accent-rose);
+      }
+
+      .save-indicator--error .save-dot {
+        background: var(--accent-rose);
+      }
+
+      @keyframes save-pulse {
+        0%,
+        100% {
+          opacity: 1;
+        }
+        50% {
+          opacity: 0.4;
+        }
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        .save-indicator,
+        .save-indicator--saving .save-dot {
+          animation: none;
+          transition: none;
+        }
+      }
+
       .lang-toggle {
         display: inline-flex;
         padding: 2px;
@@ -315,14 +400,23 @@ export class AppComponent implements OnInit {
 
   readonly activeView = signal<ActiveView>('pipeline');
   readonly locale = signal<Locale>('fr');
-  readonly selectedProposalId = signal<string | null>(null);
+  readonly selectedProposalId = this.proposalService.selectedId;
+  readonly selectedProposal = this.proposalService.selectedProposal;
 
-  readonly selectedProposal = computed<Proposal | null>(() => {
-    const id = this.selectedProposalId();
-    if (!id) {
-      return null;
+  readonly saveStateLabel = computed<string>(() => {
+    const state = this.proposalService.saveState();
+    const isFr = this.locale() === 'fr';
+    switch (state) {
+      case 'saving':
+        return isFr ? 'Enregistrement…' : 'Saving…';
+      case 'saved':
+        return isFr ? 'Enregistré' : 'Saved';
+      case 'error':
+        return isFr ? 'Échec · Rollback' : 'Error · Rolled back';
+      case 'idle':
+      default:
+        return '';
     }
-    return this.proposalService.proposals().find((p) => p.id === id) ?? null;
   });
 
   ngOnInit(): void {
@@ -330,14 +424,14 @@ export class AppComponent implements OnInit {
   }
 
   openProposal(proposal: Proposal): void {
-    this.selectedProposalId.set(proposal.id);
+    this.proposalService.selectProposal(proposal.id);
     this.activeView.set('portal');
   }
 
   async handleGenerate(payload: GenerateProposalPayload): Promise<void> {
     try {
       const created = await this.proposalService.generateProposal(payload);
-      this.selectedProposalId.set(created.id);
+      this.proposalService.selectProposal(created.id);
       this.activeView.set('portal');
       this.toastStore.success(
         this.locale() === 'fr'

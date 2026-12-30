@@ -115,6 +115,7 @@ import {
               >
                 <option value="EUR">EUR (€)</option>
                 <option value="USD">USD ($)</option>
+                <option value="XAF">XAF (FCFA)</option>
                 <option value="XOF">XOF (FCFA)</option>
               </select>
             </div>
@@ -515,13 +516,17 @@ export class CallStudioComponent {
     if (!this.canSubmit() || this.loading()) {
       return;
     }
+    const notes = this.callNotes().trim();
+    const lang = this.locale();
     this.generate.emit({
       client_name: this.clientName().trim(),
       client_company: this.clientCompany().trim(),
       client_email: this.clientEmail().trim(),
       currency: this.currency(),
-      call_notes: this.callNotes().trim(),
-      language: this.locale(),
+      notes,
+      lang,
+      call_notes: notes,
+      language: lang,
     });
   }
 }

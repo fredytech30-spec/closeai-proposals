@@ -562,7 +562,7 @@ export class PipelineBoardComponent {
     if (currency === 'USD') {
       return Math.round(amount * 0.92);
     }
-    if (currency === 'XOF') {
+    if (currency === 'XOF' || currency === 'XAF') {
       return Math.round(amount / 655.957);
     }
     return amount;

@@ -2611,3 +2611,139 @@ class DevOpsAndHardeningTests(TestCase):
             "retries:",
         ):
             self.assertIn(expected_snippet, content)
+
+
+class AngularApiContractSyncTests(TestCase):
+    REPO_ROOT = Path(settings.BASE_DIR).parent
+    FRONTEND_APP = REPO_ROOT / "frontend" / "src" / "app"
+
+    def setUp(self) -> None:
+        super().setUp()
+        caches["default"].clear()
+
+    def tearDown(self) -> None:
+        caches["default"].clear()
+        super().tearDown()
+
+    def test_angular_api_service_and_model_align_with_django_contract(self) -> None:
+        """Angular model & ProposalApiService match Django's endpoints, notes, DEPOSIT_PAID->paid, and patchProposal."""
+        model_path = self.FRONTEND_APP / "models" / "proposal.model.ts"
+        api_path = self.FRONTEND_APP / "core" / "api" / "proposal-api.service.ts"
+        svc_path = self.FRONTEND_APP / "services" / "proposal.service.ts"
+
+        for path in (model_path, api_path, svc_path):
+            self.assertTrue(path.is_file(), msg=f"Missing Angular contract file: {path}")
+
+        model_src = model_path.read_text(encoding="utf-8")
+        api_src = api_path.read_text(encoding="utf-8")
+        svc_src = svc_path.read_text(encoding="utf-8")
+
+        self.assertIn("export function mapBackendStatusToDealStatus", model_src)
+        self.assertIn("'DEPOSIT_PAID'", model_src)
+        self.assertIn("export function toApiCurrency", model_src)
+        self.assertIn("export interface PatchProposalPayload", model_src)
+        self.assertIn("export function normalizeProposal", model_src)
+
+        for method_sig in (
+            "listProposals(",
+            "generateProposal(",
+            "patchProposal(",
+            "duplicateProposal(",
+            "sendProposal(",
+            "signProposal(",
+            "payDeposit(",
+            "getProposalEvents(",
+            "generateFollowUp(",
+            "getAnalytics(",
+            "exportCsv(",
+            "getPublicProposal(",
+            "signPublicProposal(",
+            "payPublicProposalDeposit(",
+        ):
+            self.assertIn(method_sig, api_src)
+
+        self.assertIn("notes,", api_src)
+        self.assertIn("signerName", api_src)
+        self.assertNotIn("/status/", api_src)
+        self.assertNotIn("/status/", svc_src)
+        self.assertIn("private readonly api = inject(ProposalApiService)", svc_src)
+        self.assertIn("async patchProposal(", svc_src)
+
+    def test_angular_payload_shapes_roundtrip_through_django_lifecycle(self) -> None:
+        """Exact payloads produced by ProposalApiService succeed across generate -> patch -> send -> sign -> pay-deposit."""
+        with mock.patch.dict(os.environ, {"GROQ_API_KEY": ""}, clear=False):
+            gen_res = self.client.post(
+                "/api/proposals/generate/",
+                data=json.dumps(
+                    {
+                        "notes": (
+                            "Atelier découverte avec Nadia (CEO, SahelPay). "
+                            "Budget 12000000 FCFA, livraison 6 semaines, intégration Mobile Money."
+                        ),
+                        "client_name": "Nadia Kouassi",
+                        "client_company": "SahelPay",
+                        "client_email": "nadia@sahelpay.cm",
+                        "currency": "XAF",
+                        "lang": "fr",
+                    }
+                ),
+                content_type="application/json",
+            )
+        self.assertEqual(gen_res.status_code, 201)
+        created = gen_res.json()
+        self.assertEqual(created["currency"], "XAF")
+        self.assertEqual(created["status"], "DRAFT")
+        proposal_id = created["id"]
+
+        patch_res = self.client.patch(
+            f"/api/proposals/{proposal_id}/",
+            data=json.dumps(
+                {
+                    "expected_version": created["version"],
+                    "notes": "Notes mises à jour depuis le studio Angular.",
+                    "line_items": [
+                        {
+                            "title": "Architecture & Core API",
+                            "description": "Django 5 + Angular 19",
+                            "quantity": 10,
+                            "unit_price": 450000,
+                        }
+                    ],
+                    "milestones": [
+                        {"title": "Acompte (30%)", "due_offset": "Signature", "percentage": 30},
+                        {"title": "Beta (40%)", "due_offset": "Semaine 4", "percentage": 40},
+                        {"title": "Solde (30%)", "due_offset": "Mise en prod", "percentage": 30},
+                    ],
+                }
+            ),
+            content_type="application/json",
+        )
+        self.assertEqual(patch_res.status_code, 200)
+        patched = patch_res.json()
+        self.assertEqual(patched["version"], created["version"] + 1)
+        self.assertEqual(patched["source_notes"], "Notes mises à jour depuis le studio Angular.")
+        self.assertEqual(len(patched["line_items"]), 1)
+
+        send_res = self.client.post(f"/api/proposals/{proposal_id}/send/", data="{}", content_type="application/json")
+        self.assertEqual(send_res.status_code, 200)
+        self.assertEqual(send_res.json()["status"], "SENT")
+
+        sign_res = self.client.post(
+            f"/api/proposals/{proposal_id}/sign/",
+            data=json.dumps({"signerName": "Nadia Kouassi"}),
+            content_type="application/json",
+        )
+        self.assertEqual(sign_res.status_code, 200)
+        self.assertEqual(sign_res.json()["status"], "SIGNED")
+        self.assertEqual(sign_res.json()["signed_by_name"], "Nadia Kouassi")
+
+        pay_res = self.client.post(
+            f"/api/proposals/{proposal_id}/pay-deposit/",
+            data="{}",
+            content_type="application/json",
+        )
+        self.assertEqual(pay_res.status_code, 200)
+        paid = pay_res.json()
+        self.assertEqual(paid["status"], "DEPOSIT_PAID")
+        self.assertIsNotNone(paid["deposit_paid_at"])
+

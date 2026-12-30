@@ -1023,6 +1023,7 @@ export class ProposalPortalComponent {
       return;
     }
     this.signProposal.emit({
+      signerName: name,
       signed_by: name,
       signed_role: this.signerRole().trim(),
     });

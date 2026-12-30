@@ -8,9 +8,11 @@ import {
   SignProposalPayload,
 } from './models/proposal.model';
 import { ProposalService } from './services/proposal.service';
+import { ToastStore } from './core/store/toast.store';
 import { PipelineBoardComponent } from './components/pipeline-board.component';
 import { CallStudioComponent } from './components/call-studio.component';
 import { ProposalPortalComponent } from './components/proposal-portal.component';
+import { ToastContainerComponent } from './shared/toast-container.component';
 
 type ActiveView = 'pipeline' | 'studio' | 'portal';
 
@@ -22,6 +24,7 @@ type ActiveView = 'pipeline' | 'studio' | 'portal';
     PipelineBoardComponent,
     CallStudioComponent,
     ProposalPortalComponent,
+    ToastContainerComponent,
   ],
   template: `
     <div class="app-layout">
@@ -132,6 +135,8 @@ type ActiveView = 'pipeline' | 'studio' | 'portal';
           />
         }
       </main>
+
+      <app-toast-container [locale]="locale()" />
     </div>
   `,
   styles: [
@@ -306,6 +311,7 @@ type ActiveView = 'pipeline' | 'studio' | 'portal';
 })
 export class AppComponent implements OnInit {
   readonly proposalService = inject(ProposalService);
+  readonly toastStore = inject(ToastStore);
 
   readonly activeView = signal<ActiveView>('pipeline');
   readonly locale = signal<Locale>('fr');
@@ -329,20 +335,65 @@ export class AppComponent implements OnInit {
   }
 
   async handleGenerate(payload: GenerateProposalPayload): Promise<void> {
-    const created = await this.proposalService.generateProposal(payload);
-    this.selectedProposalId.set(created.id);
-    this.activeView.set('portal');
+    try {
+      const created = await this.proposalService.generateProposal(payload);
+      this.selectedProposalId.set(created.id);
+      this.activeView.set('portal');
+      this.toastStore.success(
+        this.locale() === 'fr'
+          ? `Proposition ${created.reference} générée.`
+          : `Proposal ${created.reference} generated.`
+      );
+    } catch (err) {
+      this.toastStore.error(this.extractErrorMessage(err));
+    }
   }
 
   async handleSign(id: string, payload: SignProposalPayload): Promise<void> {
-    await this.proposalService.signProposal(id, payload);
+    try {
+      const updated = await this.proposalService.signProposal(id, payload);
+      this.toastStore.success(
+        this.locale() === 'fr'
+          ? `Signature enregistrée pour ${updated.reference}.`
+          : `E-signature recorded for ${updated.reference}.`
+      );
+    } catch (err) {
+      this.toastStore.error(this.extractErrorMessage(err));
+    }
   }
 
   async handlePayDeposit(id: string): Promise<void> {
-    await this.proposalService.payDeposit(id);
+    try {
+      const updated = await this.proposalService.payDeposit(id);
+      this.toastStore.success(
+        this.locale() === 'fr'
+          ? `Acompte 30% encaissé pour ${updated.reference}.`
+          : `30% deposit recorded for ${updated.reference}.`
+      );
+    } catch (err) {
+      this.toastStore.error(this.extractErrorMessage(err));
+    }
   }
 
   async handleStatusChange(id: string, status: DealStatus): Promise<void> {
-    await this.proposalService.updateStatus(id, status);
+    try {
+      const updated = await this.proposalService.updateStatus(id, status);
+      this.toastStore.info(
+        this.locale() === 'fr'
+          ? `Statut de ${updated.reference} mis à jour.`
+          : `Status updated for ${updated.reference}.`
+      );
+    } catch (err) {
+      this.toastStore.error(this.extractErrorMessage(err));
+    }
+  }
+
+  private extractErrorMessage(err: unknown): string {
+    if (err instanceof Error && err.message.trim()) {
+      return err.message;
+    }
+    return this.locale() === 'fr'
+      ? 'Une erreur est survenue lors de l’opération.'
+      : 'An unexpected error occurred.';
   }
 }

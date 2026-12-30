@@ -2747,3 +2747,63 @@ class AngularApiContractSyncTests(TestCase):
         self.assertEqual(paid["status"], "DEPOSIT_PAID")
         self.assertIsNotNone(paid["deposit_paid_at"])
 
+
+class ToastAccessibilityAndStoreTests(TestCase):
+    REPO_ROOT = Path(settings.BASE_DIR).parent
+    FRONTEND_APP = REPO_ROOT / "frontend" / "src" / "app"
+
+    def test_toast_store_and_accessible_container_contract(self) -> None:
+        """ToastStore and ToastContainerComponent enforce ARIA live status, Undo action, reduced motion, and zero hardcoded hex."""
+        model_path = self.FRONTEND_APP / "core" / "store" / "toast.model.ts"
+        store_path = self.FRONTEND_APP / "core" / "store" / "toast.store.ts"
+        container_path = self.FRONTEND_APP / "shared" / "toast-container.component.ts"
+        app_path = self.FRONTEND_APP / "app.component.ts"
+
+        for path in (model_path, store_path, container_path, app_path):
+            self.assertTrue(path.is_file(), msg=f"Missing Angular toast file: {path}")
+
+        store_src = store_path.read_text(encoding="utf-8")
+        container_src = container_path.read_text(encoding="utf-8")
+        app_src = app_path.read_text(encoding="utf-8")
+
+        for method_sig in (
+            "show(",
+            "success(",
+            "info(",
+            "warning(",
+            "error(",
+            "undo(",
+            "pauseTimer(",
+            "resumeTimer(",
+            "triggerAction(",
+            "dismiss(",
+            "clear(",
+        ):
+            self.assertIn(method_sig, store_src)
+
+        for a11y_marker in (
+            'role="status"',
+            'aria-live="polite"',
+            'aria-atomic="true"',
+            "prefers-reduced-motion",
+            ":focus-visible",
+            "no-print",
+            "toastStore.pauseTimer(",
+            "toastStore.resumeTimer(",
+            "onActionClick(",
+            "toastStore.dismiss(",
+        ):
+            self.assertIn(a11y_marker, container_src)
+
+        # Enforce zero hardcoded hex colors in the new ToastContainerComponent
+        self.assertIsNone(
+            re.search(r"#[0-9a-fA-F]{3,8}\b", container_src),
+            msg="ToastContainerComponent must use CSS tokens instead of hardcoded hex colors.",
+        )
+
+        # Verify AppComponent mounts ToastContainerComponent and injects ToastStore
+        self.assertIn("ToastContainerComponent", app_src)
+        self.assertIn("<app-toast-container", app_src)
+        self.assertIn("inject(ToastStore)", app_src)
+
+

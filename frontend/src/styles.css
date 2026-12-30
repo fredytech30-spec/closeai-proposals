@@ -9,6 +9,10 @@
   --ink-muted: #6B7280;
   --border-hairline: #E5E7EB;
   --border-strong: #D1D5DB;
+  --border-indigo: #C7D2FE;
+  --border-emerald: #A7F3D0;
+  --border-amber: #FDE68A;
+  --border-rose: #FECDD3;
   --accent-indigo: #1E3A8A;
   --accent-indigo-hover: #172554;
   --accent-indigo-soft: #EEF2FF;
@@ -23,6 +27,7 @@
   --radius-lg: 12px;
   --shadow-xs: 0 1px 2px rgba(17, 24, 39, 0.04);
   --shadow-sm: 0 1px 3px rgba(17, 24, 39, 0.06), 0 1px 2px rgba(17, 24, 39, 0.03);
+  --shadow-md: 0 10px 25px -5px rgba(17, 24, 39, 0.1), 0 4px 10px -4px rgba(17, 24, 39, 0.06);
 }
 
 *,
@@ -59,6 +64,27 @@ textarea {
 
 button {
   cursor: pointer;
+}
+
+button:focus-visible,
+[role="button"]:focus-visible,
+a:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid var(--accent-indigo);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }
 
 .tabular-nums {

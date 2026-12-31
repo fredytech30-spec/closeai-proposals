@@ -33,6 +33,10 @@ export class ProposalService {
     this.store.selectProposal(id);
   }
 
+  async loadProposal(id: string): Promise<Proposal | null> {
+    return this.store.loadProposal(id);
+  }
+
   async fetchProposals(filters?: ProposalFilters): Promise<void> {
     return this.store.fetchProposals(filters);
   }

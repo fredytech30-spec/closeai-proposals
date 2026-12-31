@@ -1,4 +1,4 @@
-import { Component, OnInit, computed, inject, signal } from '@angular/core';
+import { Component, OnDestroy, OnInit, computed, inject, signal } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import {
   DealStatus,
@@ -9,12 +9,22 @@ import {
 } from './models/proposal.model';
 import { ProposalService } from './services/proposal.service';
 import { ToastStore } from './core/store/toast.store';
+import {
+  ActiveView,
+  PersistedUiState,
+  PortalViewMode,
+  UI_STATE_STORAGE_KEY,
+  buildAppUrl,
+  findProposalByIdentifier,
+  parseDeepLinkSearch,
+  parsePersistedUiState,
+  resolveInitialUiState,
+  serializePersistedUiState,
+} from './core/navigation/url-state';
 import { PipelineBoardComponent } from './components/pipeline-board.component';
 import { CallStudioComponent } from './components/call-studio.component';
 import { ProposalPortalComponent } from './components/proposal-portal.component';
 import { ToastContainerComponent } from './shared/toast-container.component';
-
-type ActiveView = 'pipeline' | 'studio' | 'portal';
 
 @Component({
   selector: 'app-root',
@@ -35,7 +45,7 @@ type ActiveView = 'pipeline' | 'studio' | 'portal';
             <button
               type="button"
               class="brand-btn"
-              (click)="activeView.set('pipeline')"
+              (click)="navigateToPipeline()"
             >
               <span class="brand-badge">CA</span>
               <span class="brand-name">CloseAI</span>
@@ -46,7 +56,8 @@ type ActiveView = 'pipeline' | 'studio' | 'portal';
                 type="button"
                 class="nav-link"
                 [class.nav-link--active]="activeView() === 'pipeline'"
-                (click)="activeView.set('pipeline')"
+                [attr.aria-current]="activeView() === 'pipeline' ? 'page' : null"
+                (click)="navigateToPipeline()"
               >
                 {{ locale() === 'fr' ? 'Pipeline' : 'Pipeline' }}
               </button>
@@ -54,7 +65,8 @@ type ActiveView = 'pipeline' | 'studio' | 'portal';
                 type="button"
                 class="nav-link"
                 [class.nav-link--active]="activeView() === 'studio'"
-                (click)="activeView.set('studio')"
+                [attr.aria-current]="activeView() === 'studio' ? 'page' : null"
+                (click)="navigateToStudio()"
               >
                 {{ locale() === 'fr' ? 'Nouvel Appel → Devis' : 'New Call → Proposal' }}
               </button>
@@ -105,7 +117,8 @@ type ActiveView = 'pipeline' | 'studio' | 'portal';
                 type="button"
                 class="lang-btn"
                 [class.lang-btn--active]="locale() === 'fr'"
-                (click)="locale.set('fr')"
+                [attr.aria-pressed]="locale() === 'fr'"
+                (click)="setLocale('fr')"
               >
                 FR
               </button>
@@ -113,7 +126,8 @@ type ActiveView = 'pipeline' | 'studio' | 'portal';
                 type="button"
                 class="lang-btn"
                 [class.lang-btn--active]="locale() === 'en'"
-                (click)="locale.set('en')"
+                [attr.aria-pressed]="locale() === 'en'"
+                (click)="setLocale('en')"
               >
                 EN
               </button>
@@ -129,25 +143,59 @@ type ActiveView = 'pipeline' | 'studio' | 'portal';
             [proposals]="proposalService.proposals()"
             [locale]="locale()"
             (selectProposal)="openProposal($event)"
-            (newCall)="activeView.set('studio')"
+            (newCall)="navigateToStudio()"
           />
         } @else if (activeView() === 'studio') {
           <app-call-studio
             [locale]="locale()"
             [loading]="proposalService.loading()"
             (generate)="handleGenerate($event)"
-            (cancel)="activeView.set('pipeline')"
+            (cancel)="navigateToPipeline()"
           />
         } @else if (selectedProposal(); as current) {
           <app-proposal-portal
             [proposal]="current"
             [locale]="locale()"
             [loading]="proposalService.loading()"
-            (back)="activeView.set('pipeline')"
+            [portalMode]="portalMode()"
+            (portalModeChange)="setPortalMode($event)"
+            (back)="navigateToPipeline()"
             (signProposal)="handleSign(current.id, $event)"
             (payDepositEvent)="handlePayDeposit(current.id)"
             (statusChange)="handleStatusChange(current.id, $event)"
           />
+        } @else if (resolvingDeepLink() || proposalService.loading()) {
+          <section
+            class="card portal-skeleton"
+            role="status"
+            aria-live="polite"
+            [attr.aria-label]="locale() === 'fr' ? 'Chargement de la proposition' : 'Loading proposal'"
+          >
+            <div class="skeleton skeleton-line skeleton-short"></div>
+            <div class="skeleton skeleton-line skeleton-title"></div>
+            <div class="skeleton skeleton-card"></div>
+            <div class="skeleton skeleton-card"></div>
+          </section>
+        } @else {
+          <section class="card portal-missing" role="alert">
+            <h1 class="portal-missing-title">
+              {{ locale() === 'fr' ? 'Proposition introuvable' : 'Proposal not found' }}
+            </h1>
+            <p class="portal-missing-desc">
+              {{
+                locale() === 'fr'
+                  ? 'Le lien demandé (' + (missingDeepLinkId() || '') + ') ne correspond à aucune proposition disponible.'
+                  : 'The requested link (' + (missingDeepLinkId() || '') + ') does not match any available proposal.'
+              }}
+            </p>
+            <button
+              type="button"
+              class="btn btn-primary"
+              (click)="navigateToPipeline()"
+            >
+              ← {{ locale() === 'fr' ? 'Retour au Pipeline' : 'Back to Pipeline' }}
+            </button>
+          </section>
         }
       </main>
 
@@ -380,6 +428,42 @@ type ActiveView = 'pipeline' | 'studio' | 'portal';
         flex: 1;
       }
 
+      .portal-skeleton,
+      .portal-missing {
+        max-width: 920px;
+        margin: 0 auto;
+        padding: 28px 32px;
+        display: flex;
+        flex-direction: column;
+        gap: 16px;
+      }
+
+      .skeleton-short {
+        width: 140px;
+        height: 14px;
+      }
+
+      .skeleton-title {
+        width: 62%;
+        height: 24px;
+      }
+
+      .portal-missing {
+        align-items: flex-start;
+      }
+
+      .portal-missing-title {
+        font-size: 18px;
+        font-weight: 600;
+        color: var(--ink-primary);
+      }
+
+      .portal-missing-desc {
+        font-size: 13.5px;
+        color: var(--ink-secondary);
+        line-height: 1.5;
+      }
+
       @media (max-width: 720px) {
         .navbar-inner {
           padding: 0 14px;
@@ -396,14 +480,47 @@ type ActiveView = 'pipeline' | 'studio' | 'portal';
     `,
   ],
 })
-export class AppComponent implements OnInit {
+export class AppComponent implements OnInit, OnDestroy {
   readonly proposalService = inject(ProposalService);
   readonly toastStore = inject(ToastStore);
 
   readonly activeView = signal<ActiveView>('pipeline');
+  readonly portalMode = signal<PortalViewMode>('client');
   readonly locale = signal<Locale>('fr');
+  readonly resolvingDeepLink = signal<boolean>(false);
+  readonly missingDeepLinkId = signal<string | null>(null);
   readonly selectedProposalId = this.proposalService.selectedId;
   readonly selectedProposal = this.proposalService.selectedProposal;
+
+  private readonly onPopState = (): void => {
+    if (typeof window === 'undefined') {
+      return;
+    }
+    const parsed = parseDeepLinkSearch(window.location.search);
+    if (parsed.locale) {
+      this.locale.set(parsed.locale);
+    }
+    this.missingDeepLinkId.set(null);
+
+    if (parsed.proposalId) {
+      this.portalMode.set(parsed.portalMode ?? 'client');
+      this.activeView.set('portal');
+      this.proposalService.selectProposal(parsed.proposalId);
+      const localMatch = findProposalByIdentifier(
+        this.proposalService.proposals(),
+        parsed.proposalId
+      );
+      if (!localMatch) {
+        void this.resolveDeepLinkedProposal(parsed.proposalId);
+      }
+    } else if (parsed.activeView === 'studio') {
+      this.activeView.set('studio');
+    } else {
+      this.activeView.set('pipeline');
+      this.proposalService.selectProposal(null);
+    }
+    this.persistUiState();
+  };
 
   readonly saveStateLabel = computed<string>(() => {
     const state = this.proposalService.saveState();
@@ -422,19 +539,81 @@ export class AppComponent implements OnInit {
   });
 
   ngOnInit(): void {
-    void this.proposalService.fetchProposals();
+    const search = typeof window !== 'undefined' ? window.location.search : '';
+    const initial = resolveInitialUiState(search, this.readPersistedUiState());
+
+    this.locale.set(initial.state.locale);
+    this.portalMode.set(initial.state.portalMode);
+    this.activeView.set(initial.state.activeView);
+    this.proposalService.selectProposal(initial.state.selectedProposalId);
+    this.persistUiState();
+
+    if (initial.fromUrlDeepLink) {
+      this.syncBrowserUrl('replace');
+    }
+
+    if (typeof window !== 'undefined') {
+      window.addEventListener('popstate', this.onPopState);
+    }
+
+    void this.hydrateInitialProposals(
+      initial.state.selectedProposalId,
+      initial.fromUrlDeepLink
+    );
+  }
+
+  ngOnDestroy(): void {
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('popstate', this.onPopState);
+    }
+  }
+
+  navigateToPipeline(): void {
+    this.missingDeepLinkId.set(null);
+    this.resolvingDeepLink.set(false);
+    this.proposalService.selectProposal(null);
+    this.activeView.set('pipeline');
+    this.persistUiState();
+    this.syncBrowserUrl('push');
+  }
+
+  navigateToStudio(): void {
+    this.missingDeepLinkId.set(null);
+    this.resolvingDeepLink.set(false);
+    this.activeView.set('studio');
+    this.persistUiState();
+    this.syncBrowserUrl('push');
   }
 
   openProposal(proposal: Proposal): void {
+    this.missingDeepLinkId.set(null);
     this.proposalService.selectProposal(proposal.id);
     this.activeView.set('portal');
+    this.persistUiState();
+    this.syncBrowserUrl('push');
+  }
+
+  setPortalMode(mode: PortalViewMode): void {
+    this.portalMode.set(mode);
+    this.persistUiState();
+    if (this.activeView() === 'portal') {
+      this.syncBrowserUrl('replace');
+    }
+  }
+
+  setLocale(nextLocale: Locale): void {
+    this.locale.set(nextLocale);
+    this.persistUiState();
   }
 
   async handleGenerate(payload: GenerateProposalPayload): Promise<void> {
     try {
       const created = await this.proposalService.generateProposal(payload);
+      this.missingDeepLinkId.set(null);
       this.proposalService.selectProposal(created.id);
       this.activeView.set('portal');
+      this.persistUiState();
+      this.syncBrowserUrl('push');
       this.toastStore.success(
         this.locale() === 'fr'
           ? `Proposition ${created.reference} générée.`
@@ -481,6 +660,130 @@ export class AppComponent implements OnInit {
       );
     } catch (err) {
       this.toastStore.error(this.extractErrorMessage(err));
+    }
+  }
+
+  private async hydrateInitialProposals(
+    targetProposalId: string | null,
+    fromUrlDeepLink: boolean
+  ): Promise<void> {
+    if (targetProposalId) {
+      this.resolvingDeepLink.set(true);
+    }
+
+    try {
+      await this.proposalService.fetchProposals();
+
+      if (!targetProposalId) {
+        return;
+      }
+      if (this.activeView() !== 'portal' || this.selectedProposalId() !== targetProposalId) {
+        return;
+      }
+
+      const localMatch = findProposalByIdentifier(
+        this.proposalService.proposals(),
+        targetProposalId
+      );
+      if (localMatch) {
+        this.proposalService.selectProposal(localMatch.id);
+        this.missingDeepLinkId.set(null);
+        this.persistUiState();
+        if (localMatch.id !== targetProposalId) {
+          this.syncBrowserUrl('replace');
+        }
+        return;
+      }
+
+      if (fromUrlDeepLink) {
+        await this.resolveDeepLinkedProposal(targetProposalId);
+        return;
+      }
+
+      // Stale persisted selection from localStorage — reset cleanly to pipeline
+      this.proposalService.selectProposal(null);
+      this.activeView.set('pipeline');
+      this.persistUiState();
+      this.syncBrowserUrl('replace');
+    } finally {
+      this.resolvingDeepLink.set(false);
+    }
+  }
+
+  private async resolveDeepLinkedProposal(targetProposalId: string): Promise<void> {
+    this.resolvingDeepLink.set(true);
+    try {
+      const loaded = await this.proposalService.loadProposal(targetProposalId);
+      if (this.activeView() !== 'portal' || this.selectedProposalId() !== targetProposalId) {
+        return;
+      }
+      if (loaded) {
+        this.missingDeepLinkId.set(null);
+        this.persistUiState();
+        if (loaded.id !== targetProposalId) {
+          this.syncBrowserUrl('replace');
+        }
+        return;
+      }
+
+      this.missingDeepLinkId.set(targetProposalId);
+      this.toastStore.warning(
+        this.locale() === 'fr'
+          ? `Proposition introuvable pour le lien « ${targetProposalId} ».`
+          : `No proposal found for deep-link “${targetProposalId}”.`
+      );
+    } finally {
+      this.resolvingDeepLink.set(false);
+    }
+  }
+
+  private currentUiState(): PersistedUiState {
+    return {
+      activeView: this.activeView(),
+      selectedProposalId: this.selectedProposalId(),
+      portalMode: this.portalMode(),
+      locale: this.locale(),
+    };
+  }
+
+  private readPersistedUiState(): Partial<PersistedUiState> | null {
+    try {
+      if (typeof localStorage === 'undefined') {
+        return null;
+      }
+      return parsePersistedUiState(localStorage.getItem(UI_STATE_STORAGE_KEY));
+    } catch {
+      return null;
+    }
+  }
+
+  private persistUiState(): void {
+    try {
+      if (typeof localStorage === 'undefined') {
+        return;
+      }
+      localStorage.setItem(
+        UI_STATE_STORAGE_KEY,
+        serializePersistedUiState(this.currentUiState())
+      );
+    } catch {
+      // Ignore storage quota / private browsing errors
+    }
+  }
+
+  private syncBrowserUrl(mode: 'push' | 'replace'): void {
+    if (typeof window === 'undefined' || !window.history) {
+      return;
+    }
+    const nextUrl = buildAppUrl(window.location.href, this.currentUiState());
+    const currentRelative = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+    if (nextUrl === currentRelative) {
+      return;
+    }
+    if (mode === 'push') {
+      window.history.pushState(this.currentUiState(), '', nextUrl);
+    } else {
+      window.history.replaceState(this.currentUiState(), '', nextUrl);
     }
   }
 

@@ -3004,5 +3004,65 @@ class DesignSystemModularityAndA11yTests(TestCase):
         self.assertIn('[attr.aria-selected]="selectedStatus() === filter"', pipeline_src)
 
 
+class UrlDeepLinkingAndPersistenceTests(TestCase):
+    REPO_ROOT = Path(settings.BASE_DIR).parent
+    FRONTEND_APP = REPO_ROOT / "frontend" / "src" / "app"
+
+    def test_url_deep_linking_and_ui_state_persistence_contract(self) -> None:
+        """AppComponent, ProposalPortalComponent, and ProposalStore implement ?proposal=&mode=client deep-linking, popstate, and localStorage persistence."""
+        url_state_path = self.FRONTEND_APP / "core" / "navigation" / "url-state.ts"
+        url_state_spec_path = self.FRONTEND_APP / "core" / "navigation" / "url-state.spec.ts"
+        app_path = self.FRONTEND_APP / "app.component.ts"
+        portal_path = self.FRONTEND_APP / "components" / "proposal-portal.component.ts"
+        store_path = self.FRONTEND_APP / "core" / "store" / "proposal.store.ts"
+        svc_path = self.FRONTEND_APP / "services" / "proposal.service.ts"
+
+        for path in (url_state_path, url_state_spec_path, app_path, portal_path, store_path, svc_path):
+            self.assertTrue(path.is_file(), msg=f"Missing Angular deep-linking file: {path}")
+
+        url_state_src = url_state_path.read_text(encoding="utf-8")
+        app_src = app_path.read_text(encoding="utf-8")
+        portal_src = portal_path.read_text(encoding="utf-8")
+        store_src = store_path.read_text(encoding="utf-8")
+        svc_src = svc_path.read_text(encoding="utf-8")
+
+        for helper_sym in (
+            "UI_STATE_STORAGE_KEY",
+            "parseDeepLinkSearch(",
+            "parsePersistedUiState(",
+            "serializePersistedUiState(",
+            "resolveInitialUiState(",
+            "buildAppUrl(",
+            "buildClientShareUrl(",
+            "findProposalByIdentifier(",
+        ):
+            self.assertIn(helper_sym, url_state_src)
+
+        for app_marker in (
+            "implements OnInit, OnDestroy",
+            "portalMode = signal<PortalViewMode>('client')",
+            "resolvingDeepLink = signal<boolean>(false)",
+            "missingDeepLinkId = signal<string | null>(null)",
+            "window.addEventListener('popstate'",
+            "window.removeEventListener('popstate'",
+            "resolveInitialUiState(",
+            "hydrateInitialProposals(",
+            "resolveDeepLinkedProposal(",
+            "buildAppUrl(",
+            "portal-skeleton",
+            "portal-missing",
+            '[portalMode]="portalMode()"',
+            '(portalModeChange)="setPortalMode($event)"',
+        ):
+            self.assertIn(app_marker, app_src)
+
+        self.assertIn("portalMode = input<PortalViewMode>('client')", portal_src)
+        self.assertIn("portalModeChange = output<PortalViewMode>()", portal_src)
+        self.assertIn("buildClientShareUrl(", portal_src)
+        self.assertIn("async loadProposal(", store_src)
+        self.assertIn("async loadProposal(", svc_src)
+
+
+
 
 

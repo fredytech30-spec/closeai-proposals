@@ -10,6 +10,7 @@ import {
   normalizeProposal,
 } from '../../models/proposal.model';
 import { ApiClientError, ProposalApiService } from '../api/proposal-api.service';
+import { findProposalByIdentifier } from '../navigation/url-state';
 import { ToastStore } from './toast.store';
 import {
   SEED_PROPOSALS,
@@ -71,11 +72,7 @@ export class ProposalStore implements OnDestroy {
   readonly proposals = this._proposals.asReadonly();
   readonly selectedId = this._selectedId.asReadonly();
   readonly selectedProposal = computed<Proposal | null>(() => {
-    const id = this._selectedId();
-    if (!id) {
-      return null;
-    }
-    return this._proposals().find((item) => item.id === id) ?? null;
+    return findProposalByIdentifier(this._proposals(), this._selectedId());
   });
   readonly loading = this._loading.asReadonly();
   readonly saving = this._saving.asReadonly();
@@ -90,6 +87,34 @@ export class ProposalStore implements OnDestroy {
 
   selectProposal(id: string | null): void {
     this._selectedId.set(id);
+  }
+
+  async loadProposal(id: string): Promise<Proposal | null> {
+    const existing = findProposalByIdentifier(this._proposals(), id);
+    if (existing) {
+      this._selectedId.set(existing.id);
+      return existing;
+    }
+
+    this._loading.set(true);
+    this._error.set(null);
+
+    try {
+      const fetched = await this.api.getProposal(id);
+      this._backendConnected.set(true);
+      this.upsertLocalProposal(fetched);
+      this._selectedId.set(fetched.id);
+      return fetched;
+    } catch (err) {
+      if (this.shouldFallbackOffline(err)) {
+        this._backendConnected.set(false);
+      } else if (err instanceof ApiClientError && err.status !== 404) {
+        this._error.set(resolveErrorMessage(err));
+      }
+      return null;
+    } finally {
+      this._loading.set(false);
+    }
   }
 
   clearError(): void {

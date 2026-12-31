@@ -1,4 +1,4 @@
-import { Component, effect, input, output, signal } from '@angular/core';
+import { Component, OnDestroy, effect, input, output, signal } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import {
@@ -9,8 +9,7 @@ import {
   formatCurrency,
   getStatusLabel,
 } from '../models/proposal.model';
-
-type PortalViewMode = 'agency' | 'client';
+import { PortalViewMode, buildClientShareUrl } from '../core/navigation/url-state';
 
 @Component({
   selector: 'app-proposal-portal',
@@ -30,7 +29,8 @@ type PortalViewMode = 'agency' | 'client';
               type="button"
               class="segmented-btn"
               [class.segmented-btn--active]="viewMode() === 'agency'"
-              (click)="viewMode.set('agency')"
+              [attr.aria-pressed]="viewMode() === 'agency'"
+              (click)="setViewMode('agency')"
             >
               {{ locale() === 'fr' ? 'Vue Agence' : 'Agency View' }}
             </button>
@@ -38,7 +38,8 @@ type PortalViewMode = 'agency' | 'client';
               type="button"
               class="segmented-btn"
               [class.segmented-btn--active]="viewMode() === 'client'"
-              (click)="viewMode.set('client')"
+              [attr.aria-pressed]="viewMode() === 'client'"
+              (click)="setViewMode('client')"
             >
               {{ locale() === 'fr' ? 'Portail Client' : 'Client Portal' }}
             </button>
@@ -1002,12 +1003,14 @@ type PortalViewMode = 'agency' | 'client';
     `,
   ],
 })
-export class ProposalPortalComponent {
+export class ProposalPortalComponent implements OnDestroy {
   readonly proposal = input.required<Proposal>();
   readonly locale = input<Locale>('fr');
   readonly loading = input<boolean>(false);
+  readonly portalMode = input<PortalViewMode>('client');
 
   readonly back = output<void>();
+  readonly portalModeChange = output<PortalViewMode>();
   readonly signProposal = output<SignProposalPayload>();
   readonly payDepositEvent = output<void>();
   readonly statusChange = output<DealStatus>();
@@ -1017,13 +1020,29 @@ export class ProposalPortalComponent {
   readonly signerRole = signal<string>('');
   readonly acceptedTerms = signal<boolean>(true);
   readonly copiedLink = signal<boolean>(false);
+  private copiedTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor() {
+    effect(() => {
+      this.viewMode.set(this.portalMode());
+    });
     effect(() => {
       const current = this.proposal();
       this.signerName.set(current.signed_by ?? current.client_name);
       this.signerRole.set(current.signed_role ?? '');
     });
+  }
+
+  ngOnDestroy(): void {
+    if (this.copiedTimer !== null) {
+      clearTimeout(this.copiedTimer);
+      this.copiedTimer = null;
+    }
+  }
+
+  setViewMode(mode: PortalViewMode): void {
+    this.viewMode.set(mode);
+    this.portalModeChange.emit(mode);
   }
 
   sign(): void {
@@ -1050,12 +1069,22 @@ export class ProposalPortalComponent {
   }
 
   copyPortalLink(): void {
-    const shareUrl = `${window.location.origin}/?proposal=${this.proposal().id}`;
+    const shareUrl = buildClientShareUrl(
+      window.location.origin,
+      window.location.pathname,
+      this.proposal().id
+    );
     if (navigator.clipboard) {
       navigator.clipboard.writeText(shareUrl).catch(() => undefined);
     }
     this.copiedLink.set(true);
-    setTimeout(() => this.copiedLink.set(false), 2000);
+    if (this.copiedTimer !== null) {
+      clearTimeout(this.copiedTimer);
+    }
+    this.copiedTimer = setTimeout(() => {
+      this.copiedLink.set(false);
+      this.copiedTimer = null;
+    }, 2000);
   }
 
   formatAmount(amount: number): string {

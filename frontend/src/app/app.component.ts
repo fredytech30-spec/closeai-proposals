@@ -15,6 +15,7 @@ import {
   PortalViewMode,
   UI_STATE_STORAGE_KEY,
   buildAppUrl,
+  buildClientShareUrl,
   findProposalByIdentifier,
   parseDeepLinkSearch,
   parsePersistedUiState,
@@ -142,8 +143,14 @@ import { ToastContainerComponent } from './shared/toast-container.component';
           <app-pipeline-board
             [proposals]="proposalService.proposals()"
             [locale]="locale()"
+            [loading]="proposalService.loading()"
+            [busyProposalId]="busyProposalId()"
             (selectProposal)="openProposal($event)"
             (newCall)="navigateToStudio()"
+            (sendProposalQuick)="handleStatusChange($event.id, 'sent')"
+            (duplicateProposal)="handleDuplicate($event)"
+            (deleteProposal)="handleDelete($event)"
+            (copyShareLink)="handleCopyShareLink($event)"
           />
         } @else if (activeView() === 'studio') {
           <app-call-studio
@@ -489,6 +496,7 @@ export class AppComponent implements OnInit, OnDestroy {
   readonly locale = signal<Locale>('fr');
   readonly resolvingDeepLink = signal<boolean>(false);
   readonly missingDeepLinkId = signal<string | null>(null);
+  readonly busyProposalId = signal<string | null>(null);
   readonly selectedProposalId = this.proposalService.selectedId;
   readonly selectedProposal = this.proposalService.selectedProposal;
 
@@ -651,6 +659,7 @@ export class AppComponent implements OnInit, OnDestroy {
   }
 
   async handleStatusChange(id: string, status: DealStatus): Promise<void> {
+    this.busyProposalId.set(id);
     try {
       const updated = await this.proposalService.updateStatus(id, status);
       this.toastStore.info(
@@ -660,6 +669,69 @@ export class AppComponent implements OnInit, OnDestroy {
       );
     } catch (err) {
       this.toastStore.error(this.extractErrorMessage(err));
+    } finally {
+      if (this.busyProposalId() === id) {
+        this.busyProposalId.set(null);
+      }
+    }
+  }
+
+  async handleDuplicate(proposal: Proposal): Promise<void> {
+    this.busyProposalId.set(proposal.id);
+    try {
+      const duplicated = await this.proposalService.duplicateProposal(proposal.id);
+      this.toastStore.success(
+        this.locale() === 'fr'
+          ? `Proposition dupliquée sous ${duplicated.reference}.`
+          : `Proposal duplicated as ${duplicated.reference}.`
+      );
+    } catch (err) {
+      this.toastStore.error(this.extractErrorMessage(err));
+    } finally {
+      if (this.busyProposalId() === proposal.id) {
+        this.busyProposalId.set(null);
+      }
+    }
+  }
+
+  async handleDelete(proposal: Proposal): Promise<void> {
+    this.busyProposalId.set(proposal.id);
+    try {
+      await this.proposalService.deleteProposal(proposal.id);
+      this.toastStore.info(
+        this.locale() === 'fr'
+          ? `Proposition ${proposal.reference} supprimée.`
+          : `Proposal ${proposal.reference} deleted.`
+      );
+    } catch (err) {
+      this.toastStore.error(this.extractErrorMessage(err));
+    } finally {
+      if (this.busyProposalId() === proposal.id) {
+        this.busyProposalId.set(null);
+      }
+    }
+  }
+
+  async handleCopyShareLink(proposal: Proposal): Promise<void> {
+    if (typeof window === 'undefined') {
+      return;
+    }
+    const shareUrl = buildClientShareUrl(
+      window.location.origin,
+      window.location.pathname,
+      proposal.id
+    );
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(shareUrl);
+      }
+      this.toastStore.success(
+        this.locale() === 'fr'
+          ? `Lien client copié pour ${proposal.reference}.`
+          : `Client link copied for ${proposal.reference}.`
+      );
+    } catch {
+      this.toastStore.info(shareUrl);
     }
   }
 

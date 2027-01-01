@@ -25,7 +25,7 @@
 - [x] [Angular] Créer `ProposalStore` réactif Signals avec Optimistic UI, indicateur `saving/saved` et rollback sur erreur — `frontend/src/app/core/store/proposal.store.ts`, `frontend/src/app/services/proposal.service.ts`
 - [x] [Angular] Restructurer le Design System CSS en partials modulaires (`_tokens.css`, `_components.css`, `_print.css`) avec `:focus-visible` et `prefers-reduced-motion` — `frontend/src/styles/`
 - [x] [Angular] Implémenter le deep-linking URL (`?proposal=<id>&mode=client`) et la persistance d'état — `frontend/src/app/app.component.ts`
-- [ ] [Angular] Enrichir `PipelineBoardComponent` avec recherche temps réel, tri multi-colonnes, états vides illustrés et actions rapides — `frontend/src/app/components/pipeline-board.component.ts`
+- [x] [Angular] Enrichir `PipelineBoardComponent` avec recherche temps réel, tri multi-colonnes, états vides illustrés et actions rapides — `frontend/src/app/components/pipeline-board.component.ts`
 - [ ] [Angular] Créer le graphique SVG natif `RevenueForecastChartComponent` (CA brut vs pondéré par statut + tooltips) — `frontend/src/app/features/pipeline/revenue-forecast-chart.component.ts`
 - [ ] [Angular] Construire la bibliothèque de 5 templates B2B (`TemplateLibraryDrawerComponent`) — `frontend/src/app/core/data/proposal-templates.data.ts`, `frontend/src/app/features/studio/template-library-drawer.component.ts`
 - [ ] [Angular] Enrichir `CallStudioComponent` avec estimateur live (jours/TJM/budget) et raccourci `Ctrl/⌘ + Enter` — `frontend/src/app/components/call-studio.component.ts`

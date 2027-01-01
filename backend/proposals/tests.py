@@ -3063,6 +3063,74 @@ class UrlDeepLinkingAndPersistenceTests(TestCase):
         self.assertIn("async loadProposal(", svc_src)
 
 
+class PipelineBoardEnrichmentTests(TestCase):
+    REPO_ROOT = Path(settings.BASE_DIR).parent
+    FRONTEND_APP = REPO_ROOT / "frontend" / "src" / "app"
+
+    def test_pipeline_board_search_multisort_empty_states_and_quick_actions(self) -> None:
+        """PipelineBoardComponent & pipeline-board.utils implement search, multi-column sort, illustrated empty states, and quick actions."""
+        utils_path = self.FRONTEND_APP / "features" / "pipeline" / "pipeline-board.utils.ts"
+        utils_spec_path = self.FRONTEND_APP / "features" / "pipeline" / "pipeline-board.utils.spec.ts"
+        board_path = self.FRONTEND_APP / "components" / "pipeline-board.component.ts"
+        app_path = self.FRONTEND_APP / "app.component.ts"
+
+        for path in (utils_path, utils_spec_path, board_path, app_path):
+            self.assertTrue(path.is_file(), msg=f"Missing PipelineBoard file: {path}")
+
+        utils_src = utils_path.read_text(encoding="utf-8")
+        board_src = board_path.read_text(encoding="utf-8")
+        app_src = app_path.read_text(encoding="utf-8")
+
+        for helper_sym in (
+            "matchesSearchQuery(",
+            "filterProposals(",
+            "countProposalsByStatus(",
+            "toggleSortCriterion(",
+            "sortProposals(",
+            "getSortIndicator(",
+            "toEurEquivalent(",
+        ):
+            self.assertIn(helper_sym, utils_src)
+
+        for board_marker in (
+            "searchQuery = signal<string>('')",
+            "selectedCurrency = signal<FilterCurrency>('all')",
+            "sortCriteria = signal<SortCriterion[]>([...DEFAULT_SORT_CRITERIA])",
+            "pendingDeleteId = signal<string | null>(null)",
+            "sendProposalQuick = output<Proposal>()",
+            "duplicateProposal = output<Proposal>()",
+            "deleteProposal = output<Proposal>()",
+            "copyShareLink = output<Proposal>()",
+            '[attr.aria-sort]="ariaSortFor(',
+            "empty-illustration",
+            "skeleton-rows",
+            "resetFilters()",
+            "prefers-reduced-motion",
+            "tabular-nums",
+        ):
+            self.assertIn(board_marker, board_src)
+
+        for app_marker in (
+            '(sendProposalQuick)="handleStatusChange($event.id, \'sent\')"',
+            '(duplicateProposal)="handleDuplicate($event)"',
+            '(deleteProposal)="handleDelete($event)"',
+            '(copyShareLink)="handleCopyShareLink($event)"',
+            "handleDuplicate(",
+            "handleDelete(",
+            "handleCopyShareLink(",
+        ):
+            self.assertIn(app_marker, app_src)
+
+        # Ensure zero hardcoded hex literals in new/updated pipeline files
+        hex_pattern = re.compile(r"#[0-9a-fA-F]{3,8}\b")
+        for ts_path in (utils_path, utils_spec_path, board_path, app_path):
+            self.assertIsNone(
+                hex_pattern.search(ts_path.read_text(encoding="utf-8")),
+                msg=f"Hardcoded hex literal found in {ts_path.name}",
+            )
+
+
+
 
 
 
